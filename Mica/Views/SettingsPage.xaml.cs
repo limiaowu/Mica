@@ -51,11 +51,25 @@ public sealed partial class SettingsPage : UserControl
         SettingsLineNumbersToggle.IsOn = _settings.EditorShowLineNumbers;
         SettingsFirstLineIndentToggle.IsOn = _settings.EditorFirstLineIndent;
         SettingsImageStorageCombo.SelectedIndex = _settings.ImageStorageMode is >= 0 and <= 5 ? _settings.ImageStorageMode : 4;
-        SettingsImageDeleteConfirmToggle.IsOn = _settings.EditorImageDeleteConfirm;
+        SettingsImageDeleteConfirmItem.IsChecked = _settings.EditorImageDeleteConfirm;
+        SettingsGalleryDeleteConfirmItem.IsChecked = _settings.EditorGalleryDeleteConfirm;
+        SettingsCodeBlockDeleteConfirmItem.IsChecked = _settings.EditorCodeBlockDeleteConfirm;
+        SettingsMathBlockDeleteConfirmItem.IsChecked = _settings.EditorMathBlockDeleteConfirm;
+        SettingsTableDeleteConfirmItem.IsChecked = _settings.EditorTableDeleteConfirm;
+        SettingsHtmlBlockDeleteConfirmItem.IsChecked = _settings.EditorHtmlBlockDeleteConfirm;
+        SettingsDetailsBlockDeleteConfirmItem.IsChecked = _settings.EditorDetailsBlockDeleteConfirm;
+        SettingsHorizontalRuleDeleteConfirmItem.IsChecked = _settings.EditorHorizontalRuleDeleteConfirm;
+        UpdateBlockDeleteConfirmSummary();
         SettingsZoomWheelToggle.IsOn = _settings.EditorZoomWheelEnabled;
-        SettingsTableMenuStyleCombo.SelectedIndex = _settings.TableMenuStyle;
         SettingsTabCloseCombo.SelectedIndex = _settings.TabCloseButtonMode;
+        SettingsSidebarSearch.IsChecked = _settings.ShowSidebarSearch;
+        SettingsSidebarStarred.IsChecked = _settings.ShowSidebarStarred;
+        SettingsSidebarRecent.IsChecked = _settings.ShowSidebarRecent;
+        SettingsSidebarNotebooks.IsChecked = _settings.ShowSidebarNotebooks;
         SettingsOpenAfterCreateToggle.IsOn = _settings.OpenNoteAfterCreate;
+        SettingsDraftFolderBox.Text = _settings.DraftFolderPath;
+        SettingsDraftCloseCombo.SelectedIndex = _settings.DraftCloseBehavior;
+        SettingsOpenFolderCombo.SelectedIndex = _settings.OpenFolderBehavior;
         SettingsOpenTriggerCombo.SelectedIndex = _settings.OpenFileTrigger;
         SettingsFileDeleteCombo.SelectedIndex = _settings.FileDeleteMode;
         SettingsNewNotebookEntryCombo.SelectedIndex = _settings.NewNotebookEntry;
@@ -64,7 +78,23 @@ public sealed partial class SettingsPage : UserControl
         SettingsDefaultParentBox.Text = _settings.DefaultParentDir ?? "";
         SettingsRestoreToggle.IsOn = _settings.RestoreLastNotebook;
         SettingsAutoSaveCombo.SelectedIndex = AutoSaveToIndex(_settings.AutoSaveDebounceMs);
+        SettingsExternalChangeCombo.SelectedIndex = _settings.ExternalChangeBehavior;
+        LoadSystemSettings();
+        LoadEditorInteractionSettings();
         _loadingSettings = false;
+    }
+
+    private void SettingsSidebarFeature_Click(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings || sender is not CheckBox box) return;
+        var visible = box.IsChecked == true;
+        switch (box.Tag as string)
+        {
+            case "Search": _settings.ShowSidebarSearch = visible; break;
+            case "Starred": _settings.ShowSidebarStarred = visible; break;
+            case "Recent": _settings.ShowSidebarRecent = visible; break;
+            case "Notebooks": _settings.ShowSidebarNotebooks = visible; break;
+        }
     }
 
     private static int LineWidthToIndex(int px) => px switch { <= 720 => 0, >= 900 => 2, _ => 1 };
@@ -131,11 +161,34 @@ public sealed partial class SettingsPage : UserControl
         _settings.ImageStorageMode = i is >= 0 and <= 5 ? i : 4;
     }
 
-    private void SettingsImageDeleteConfirm_Toggled(object sender, RoutedEventArgs e)
+    private void SettingsBlockDeleteConfirm_Click(object sender, RoutedEventArgs e)
     {
         if (_loadingSettings) return;
-        _settings.EditorImageDeleteConfirm = SettingsImageDeleteConfirmToggle.IsOn;
+        var isChecked = sender is CheckBox { IsChecked: true };
+        if (ReferenceEquals(sender, SettingsImageDeleteConfirmItem)) _settings.EditorImageDeleteConfirm = isChecked;
+        else if (ReferenceEquals(sender, SettingsGalleryDeleteConfirmItem)) _settings.EditorGalleryDeleteConfirm = isChecked;
+        else if (ReferenceEquals(sender, SettingsCodeBlockDeleteConfirmItem)) _settings.EditorCodeBlockDeleteConfirm = isChecked;
+        else if (ReferenceEquals(sender, SettingsMathBlockDeleteConfirmItem)) _settings.EditorMathBlockDeleteConfirm = isChecked;
+        else if (ReferenceEquals(sender, SettingsTableDeleteConfirmItem)) _settings.EditorTableDeleteConfirm = isChecked;
+        else if (ReferenceEquals(sender, SettingsHtmlBlockDeleteConfirmItem)) _settings.EditorHtmlBlockDeleteConfirm = isChecked;
+        else if (ReferenceEquals(sender, SettingsDetailsBlockDeleteConfirmItem)) _settings.EditorDetailsBlockDeleteConfirm = isChecked;
+        else if (ReferenceEquals(sender, SettingsHorizontalRuleDeleteConfirmItem)) _settings.EditorHorizontalRuleDeleteConfirm = isChecked;
+        UpdateBlockDeleteConfirmSummary();
         EditorConfigChanged?.Invoke();
+    }
+
+    private void UpdateBlockDeleteConfirmSummary()
+    {
+        var count = 0;
+        if (SettingsImageDeleteConfirmItem.IsChecked == true) count++;
+        if (SettingsGalleryDeleteConfirmItem.IsChecked == true) count++;
+        if (SettingsCodeBlockDeleteConfirmItem.IsChecked == true) count++;
+        if (SettingsMathBlockDeleteConfirmItem.IsChecked == true) count++;
+        if (SettingsTableDeleteConfirmItem.IsChecked == true) count++;
+        if (SettingsHtmlBlockDeleteConfirmItem.IsChecked == true) count++;
+        if (SettingsDetailsBlockDeleteConfirmItem.IsChecked == true) count++;
+        if (SettingsHorizontalRuleDeleteConfirmItem.IsChecked == true) count++;
+        SettingsBlockDeleteConfirmButton.Content = count == 0 ? "无需确认" : $"{count} 项需要确认";
     }
 
     private void SettingsTabClose_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -152,6 +205,20 @@ public sealed partial class SettingsPage : UserControl
         _settings.OpenNoteAfterCreate = SettingsOpenAfterCreateToggle.IsOn;
     }
 
+    private async void SettingsBrowseDraftFolder_Click(object sender, RoutedEventArgs e)
+    {
+        if (PickFolderAsync is null) return;
+        var p = await PickFolderAsync();
+        if (p is not null) { _settings.DraftFolderPath = p; SettingsDraftFolderBox.Text = _settings.DraftFolderPath; }
+    }
+
+    private void SettingsDraftClose_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        var i = SettingsDraftCloseCombo.SelectedIndex;
+        _settings.DraftCloseBehavior = i < 0 ? 0 : i;
+    }
+
     private void SettingsOpenTrigger_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_loadingSettings) return;
@@ -159,11 +226,11 @@ public sealed partial class SettingsPage : UserControl
         _settings.OpenFileTrigger = i < 0 ? 0 : i;
     }
 
-    private void SettingsTableMenuStyle_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void SettingsOpenFolder_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_loadingSettings) return;
-        var i = SettingsTableMenuStyleCombo.SelectedIndex;
-        _settings.TableMenuStyle = i < 0 ? 0 : i;
+        var i = SettingsOpenFolderCombo.SelectedIndex;
+        _settings.OpenFolderBehavior = i < 0 ? 0 : i;
     }
 
     private void SettingsFileDelete_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -217,5 +284,20 @@ public sealed partial class SettingsPage : UserControl
         if (_loadingSettings) return;
         _settings.AutoSaveDebounceMs = IndexToAutoSave(SettingsAutoSaveCombo.SelectedIndex);
         EditorConfigChanged?.Invoke();
+    }
+
+    public void ScrollToExternalChange()
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            UpdateLayout();
+            SettingsExternalChangeCombo.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.5 });
+            SettingsExternalChangeCombo.Focus(FocusState.Programmatic);
+        });
+    }
+
+    private void SettingsExternalChange_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_loadingSettings) _settings.ExternalChangeBehavior = SettingsExternalChangeCombo.SelectedIndex;
     }
 }

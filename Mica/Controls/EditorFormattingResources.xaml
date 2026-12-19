@@ -1,0 +1,41 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ResourceDictionary.ThemeDictionaries>
+        <!-- 仅背景透明，文字和按钮不降低透明度；工具条透明度与菜单背景风格各自独立。 -->
+        <ResourceDictionary x:Key="Default">
+            <SolidColorBrush x:Key="EditorToolbarBackground" Color="#2C2C2C" Opacity="0.9"/>
+            <SolidColorBrush x:Key="EditorMenuBackground" Color="#2C2C2C"/>
+            <SolidColorBrush x:Key="EditorParameterPanelBackground" Color="#2C2C2C"/>
+            <StaticResource x:Key="CommandBarFlyoutBackground" ResourceKey="EditorMenuBackground"/>
+            <StaticResource x:Key="CommandBarOverflowPresenterBackground" ResourceKey="EditorMenuBackground"/>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Light">
+            <SolidColorBrush x:Key="EditorToolbarBackground" Color="#FFFFFF" Opacity="0.9"/>
+            <SolidColorBrush x:Key="EditorMenuBackground" Color="#FFFFFF"/>
+            <SolidColorBrush x:Key="EditorParameterPanelBackground" Color="#FFFFFF"/>
+            <StaticResource x:Key="CommandBarFlyoutBackground" ResourceKey="EditorMenuBackground"/>
+            <StaticResource x:Key="CommandBarOverflowPresenterBackground" ResourceKey="EditorMenuBackground"/>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="HighContrast">
+            <SolidColorBrush x:Key="EditorToolbarBackground" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="EditorMenuBackground" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="EditorParameterPanelBackground" Color="{ThemeResource SystemColorWindowColor}"/>
+            <StaticResource x:Key="CommandBarFlyoutBackground" ResourceKey="EditorMenuBackground"/>
+            <StaticResource x:Key="CommandBarOverflowPresenterBackground" ResourceKey="EditorMenuBackground"/>
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+    <!-- 配色/参数面板固定使用不透明主题底色，避免正文透出影响阅读。 -->
+    <DataTemplate x:Key="EditorAutomaticFormattingCard">
+        <Border Padding="6" CornerRadius="8" BorderThickness="1" Translation="0,0,24"
+                Background="{ThemeResource EditorParameterPanelBackground}"
+                BorderBrush="{ThemeResource SurfaceStrokeColorDefaultBrush}">
+            <Border.Shadow><ThemeShadow/></Border.Shadow>
+        </Border>
+    </DataTemplate>
+    <Style x:Key="EditorInlineColorPresenterStyle" TargetType="FlyoutPresenter">
+        <Setter Property="Background" Value="{ThemeResource EditorParameterPanelBackground}"/>
+    </Style>
+    <Style x:Key="EditorSubmenuPresenterStyle" TargetType="MenuFlyoutPresenter" BasedOn="{StaticResource DefaultMenuFlyoutPresenterStyle}">
+        <Setter Property="Background" Value="{ThemeResource EditorMenuBackground}"/>
+    </Style>
+</ResourceDictionary>

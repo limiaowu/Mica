@@ -3,7 +3,10 @@
 // ② 收到宿主回传的 editor.tableOp 后，在当前选区上执行对应命令（实际命令在 htmlTable.ts 的 runTableOp）。
 import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
 import { TextSelection } from '@milkdown/prose/state';
-import { CellSelection, isInTable } from '@milkdown/prose/tables';
+import { undo, redo } from '@milkdown/prose/history';
+import { CellSelection, TableMap, isInTable, mergeCells, splitCell } from '@milkdown/prose/tables';
+import { singleSelectedBoundaryBlock } from './core/blockBoundary';
+import { showTextContextMenu, runContextClipboard } from './editorContextMenu';
 import { runTableOp as runOp, getTableInfoAt } from './htmlTable';
 import { toggleTableReorder, isTableReorderOn } from './tableToolbar';
 import { notify } from '../ipc/bridge';
@@ -15,6 +18,14 @@ let getViewRef: (() => ProseEditorView | null) | null = null;
 export function runTableOp(op: string, value?: string | null) {
   const view = getViewRef?.();
   if (!view) return;
+  if (op.startsWith('menu.')) { runContextClipboard(view, op.slice(5)); return; }
+  // 只有执行表格命令才把完整块范围解释为全单元格；弹出菜单本身不改选区。
+  const whole = singleSelectedBoundaryBlock(view.state);
+  if (whole?.node.type.name === 'table') {
+    const map = TableMap.get(whole.node);
+    view.dispatch(view.state.tr.setSelection(CellSelection.create(view.state.doc,
+      whole.pos + 1 + map.map[0], whole.pos + 1 + map.map[map.map.length - 1])));
+  }
   // 「排序」开关不是表格内容命令，单独路由到 reorder 控制器（在 tableToolbar.ts）。
   if (op === 'tableReorderToggle') { toggleTableReorder(view); return; }
   runOp(view, op, value);
@@ -26,6 +37,26 @@ export function checkInsertTable() {
   const view = getViewRef?.();
   if (view && isInTable(view.state)) return;
   notify('host.shortcut', { action: 'insertTable' });
+}
+
+export function showTableContextMenu(view: ProseEditorView, e: MouseEvent, tablePos: number) {
+  const info = getTableInfoAt(view, tablePos);
+  const whole = singleSelectedBoundaryBlock(view.state);
+  let state = view.state;
+  if (whole?.node.type.name === 'table') {
+    const map = TableMap.get(whole.node);
+    state = state.apply(state.tr.setSelection(CellSelection.create(state.doc,
+      tablePos + 1 + map.map[0], tablePos + 1 + map.map[map.map.length - 1])));
+  }
+  notify('host.tableMenu', {
+    x: e.clientX, y: e.clientY, inHeader: state.selection.$from.parent.type.name === 'table_header',
+    rows: info?.rows ?? 0, cols: info?.cols ?? 0,
+    preset: info?.preset ?? '', radius: info?.radius ?? null, border: info?.border ?? null,
+    pos: info ? (info.width === 'full' ? 'full' : (info.align ?? 'left')) : 'left',
+    reorderOn: isTableReorderOn(), canMerge: mergeCells(state), canSplit: splitCell(state),
+    hasSelection: !view.state.selection.empty, canUndo: undo(state), canRedo: redo(state),
+    canFormat: view.state.selection instanceof TextSelection && !whole,
+  });
 }
 
 // 给编辑器容器挂右键监听。仅当右键点在表格内时接管，否则放行默认行为。getView 返回当前 ProseMirror view。
@@ -45,6 +76,7 @@ export function setupTableContextMenu(container: HTMLElement, getView: () => Pro
   container.addEventListener('contextmenu', (e) => {
     const view = getView();
     if (!view) return;
+    if (!(e.target as HTMLElement)?.closest('table')) return;
     const found = view.posAtCoords({ left: e.clientX, top: e.clientY });
     if (!found) return;
     const $pos = view.state.doc.resolve(found.pos);
@@ -65,6 +97,11 @@ export function setupTableContextMenu(container: HTMLElement, getView: () => Pro
     // 不强行把选区收回到右键点中的单元格（修「选完后鼠标稍微移到别的格再右键，多选就没了、合并不了」）。
     // 仅当没有多格选区时，才把选区落到右键点中的单元格，让命令作用在正确位置。
     const sel = view.state.selection;
+    if (sel instanceof TextSelection && !sel.empty && found.pos >= sel.from && found.pos <= sel.to) {
+      e.stopImmediatePropagation();
+      showTextContextMenu(view, e, { inTable: true });
+      return;
+    }
     const keepCellSel = sel instanceof CellSelection;
     if (!keepCellSel) {
       view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(found.pos))));
@@ -72,13 +109,6 @@ export function setupTableContextMenu(container: HTMLElement, getView: () => Pro
     // 让宿主弹原生 CommandBarFlyout（坐标用 WebView 视口 CSS 像素，≈ EditorHost 内 DIP）。
     // 一并带整表信息：行/列数、样式预设、圆角、线宽、位置态（left/center/right/full）——供菜单的「整表对齐/样式/
     // 圆角/线宽/行列」子项回填当前值（思路同图片菜单 host.imageMenu）。
-    const info = tablePos >= 0 ? getTableInfoAt(view, tablePos) : null;
-    const pos = info ? (info.width === 'full' ? 'full' : (info.align ?? 'left')) : 'left';
-    notify('host.tableMenu', {
-      x: e.clientX, y: e.clientY, inHeader,
-      rows: info?.rows ?? 0, cols: info?.cols ?? 0,
-      preset: info?.preset ?? '', radius: info?.radius ?? null, border: info?.border ?? null, pos,
-      reorderOn: isTableReorderOn(),
-    });
+    showTableContextMenu(view, e, tablePos);
   });
 }

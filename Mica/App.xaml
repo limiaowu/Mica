@@ -1,12 +1,40 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Application
     x:Class="Mica.App"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Application.Resources>
         <ResourceDictionary>
+            <!-- 查找面板底色：浅色接近白色，暗色保留独立配色，便于直接调整。 -->
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <x:Double x:Key="NotebookStatusIconOpacity">0.60</x:Double>
+                    <SolidColorBrush x:Key="OutlineLevelBackground" Color="#70E8E8E8"/>
+                    <SolidColorBrush x:Key="OutlineLevelBorder" Color="#90FFFFFF"/>
+                    <SolidColorBrush x:Key="EditorSearchPanelBackground" Color="#FCFDFC"/>
+                    <!-- 更新提示：白色底保留少量透明度，不降低文字和按钮的不透明度。 -->
+                    <SolidColorBrush x:Key="UpdateNotificationBackground" Color="#80FFFFFF"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Default">
+                    <x:Double x:Key="NotebookStatusIconOpacity">0.60</x:Double>
+                    <SolidColorBrush x:Key="OutlineLevelBackground" Color="#20D8D8D8"/>
+                    <SolidColorBrush x:Key="OutlineLevelBorder" Color="#48FFFFFF"/>
+                    <SolidColorBrush x:Key="EditorSearchPanelBackground" Color="#292D2B"/>
+                    <SolidColorBrush x:Key="UpdateNotificationBackground" Color="#80292D2B"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <x:Double x:Key="NotebookStatusIconOpacity">1</x:Double>
+                    <SolidColorBrush x:Key="OutlineLevelBackground" Color="{ThemeResource SystemColorWindowColor}"/>
+                    <SolidColorBrush x:Key="OutlineLevelBorder" Color="{ThemeResource SystemColorWindowTextColor}"/>
+                    <SolidColorBrush x:Key="EditorSearchPanelBackground" Color="{ThemeResource SystemColorWindowColor}"/>
+                    <SolidColorBrush x:Key="UpdateNotificationBackground" Color="{ThemeResource SystemColorWindowColor}"/>
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+                <ResourceDictionary Source="Controls/EditorMenuIcons.xaml" />
+                <ResourceDictionary Source="Controls/FileIcons.xaml" />
+                <ResourceDictionary Source="Controls/EditorFormattingResources.xaml" />
             </ResourceDictionary.MergedDictionaries>
         </ResourceDictionary>
     </Application.Resources>

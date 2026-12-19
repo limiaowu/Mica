@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -21,13 +22,8 @@ namespace Mica;
 // 取代原图片浮动条（浮条已下线）。
 public sealed partial class MainWindow
 {
-    // 图片右键菜单 = WinUI 官方 **CommandBarFlyout**（对标表格菜单、Win11 资源管理器右键）：
-    //   · 顶部图标条（PrimaryCommands）= 可即时调的视觉项：大小 / 圆角 / 边框（各弹子 Flyout 内嵌滑块，
-    //     拖动实时预览、不自动关）+ 裁剪（弹对话框）。这套「滑块进子 Flyout」复用底色调色板的子 Flyout 套路，
-    //     从而把原图片浮动条的滑块/NumberBox 全部迁进右键菜单（浮条下线，见 task #19）。
-    //   · 下方列表（SecondaryCommands）= 对齐 / 翻转 / 复制·路径·资源管理器 / 替换 / 删除。
-    //   组内图（图册）大小由 flex 决定、对齐无意义 → 隐藏「大小 / 对齐」。
-    //   **图标暂用 Segoe 占位字形**（与表格菜单一致，后续统一重做，不追求语义精确）。
+    // 图片菜单与文本/表格共用紧凑图标组，参数仍使用原生子 Flyout 的 preview/commit。
+    // 组内图的大小由图册布局决定，因此不显示单图“大小 / 对齐”。
     private void ShowImageContextMenu(ImageMenuHandler.ImageMenuInfo info)
     {
         if (!InEditorView) return;
@@ -38,24 +34,34 @@ public sealed partial class MainWindow
         {
             try { abs = Path.GetFullPath(info.Abs); } catch { abs = info.Abs; }
         }
-        bool hasFile = !string.IsNullOrEmpty(abs); // 网络图/内嵌 base64 无磁盘路径 → 禁用复制/路径/资源管理器项
+        bool multiple = info.Count > 1;
+        bool hasFile = !multiple && !string.IsNullOrEmpty(abs); // 多选不伪装成锚点那一张图的文件操作。
         bool grouped = info.Grouped;
 
-        var flyout = new CommandBarFlyout
-        {
-            Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft,
-            AlwaysExpanded = true, // 顶部图标条 + 下方列表同时显示
-        };
+        var flyout = CreateEditorContextMenu();
 
         // ---- 顶部图标条 ----
-        var pc = flyout.PrimaryCommands;
+        var pc = new List<AppBarButton>();
         if (!grouped) // 大小：组内图大小由 flex 决定，不出
             pc.Add(new AppBarButton { Label = "大小", Icon = AppIcon(""), Flyout = BuildImageWidthFlyout(info.Width) });
-        pc.Add(new AppBarButton { Label = "圆角", Icon = AppIcon(""), Flyout = BuildImageSliderFlyout("radius", 0, 48, info.Radius ?? 2, "圆角 (px)") });
-        pc.Add(new AppBarButton { Label = "边框", Icon = AppIcon(""), Flyout = BuildImageSliderFlyout("border", 0, 6, info.Border ?? 0, "边框宽度 (px)") });
+        pc.Add(new AppBarButton { Label = "圆角", Icon = MenuIcon("radius"), Flyout = BuildImageSliderFlyout("radius", 0, 48, info.Radius ?? 0, "圆角 (px)", info.Mixed.Contains("radius")) });
+        pc.Add(new AppBarButton { Label = "边框", Icon = MenuIcon("border"), Flyout = BuildImageSliderFlyout("border", 0, 6, info.Border ?? 0, "边框宽度 (px)", info.Mixed.Contains("border")) });
         var cropBtn = new AppBarButton { Label = "裁剪", Icon = AppIcon(""), IsEnabled = hasFile };
-        cropBtn.Click += (_, _) => _ = ShowImageCropDialogAsync(abs, string.IsNullOrEmpty(info.Crop) ? null : info.Crop);
+        bool cropRequested = false;
+        cropBtn.Click += (_, _) =>
+        {
+            // ContentDialog 与 CommandBarFlyout 都在宿主 Popup 层。必须等右键菜单完成关闭后再打开裁剪，
+            // 否则菜单会继续浮在模态遮罩和裁剪窗口上方。
+            cropRequested = true;
+            flyout.Hide();
+        };
+        flyout.Closed += (_, _) =>
+        {
+            if (cropRequested)
+                _ = ShowImageCropDialogAsync(abs, string.IsNullOrEmpty(info.Crop) ? null : info.Crop, info.ContextId);
+        };
         pc.Add(cropBtn);
+        AddEditorIconGroup(flyout, pc.ToArray());
 
         // ---- 下方列表 ----
         var sc = flyout.SecondaryCommands;
@@ -63,15 +69,23 @@ public sealed partial class MainWindow
 
         // 对齐（组内图无意义 → 不出）：子菜单 左/中/右。
         if (!grouped)
-            sc.Add(ImageSubBtn("对齐", AppIcon(""),
-                ("左对齐", "alignLeft"), ("居中", "alignCenter"), ("右对齐", "alignRight")));
+        {
+            var alignMenu = Unbounded(new MenuFlyout());
+            foreach (var (text, value, op) in new[] { ("左对齐", "left", "alignLeft"), ("居中", "center", "alignCenter"), ("右对齐", "right", "alignRight") })
+            {
+                var item = new RadioMenuFlyoutItem { Text = text, Icon = MenuIcon(op + "Image"), GroupName = "micaImageAlign", IsChecked = info.Align == value };
+                item.Click += (_, _) => _ipcRouter.SendNotification("editor.imageOp", new { op });
+                alignMenu.Items.Add(item);
+            }
+            sc.Add(new AppBarButton { Label = "对齐", Icon = AppIcon(""), Flyout = alignMenu });
+        }
 
         // 翻转：水平/垂直镜像（ToggleMenuFlyoutItem 显示当前状态，点击 toggle）。
         var flipSub = new AppBarButton { Label = "翻转", Icon = AppIcon("") };
         var flipMf = Unbounded(new MenuFlyout());
-        var flipHItem = new ToggleMenuFlyoutItem { Text = "水平翻转", IsChecked = info.FlipH };
+        var flipHItem = new ToggleMenuFlyoutItem { Icon = MenuIcon("flipHImage"), Text = info.Mixed.Contains("flipH") ? "水平翻转  —" : "水平翻转", IsChecked = !info.Mixed.Contains("flipH") && info.FlipH };
         flipHItem.Click += (_, _) => _ipcRouter.SendNotification("editor.imageOp", new { op = "flipH" });
-        var flipVItem = new ToggleMenuFlyoutItem { Text = "垂直翻转", IsChecked = info.FlipV };
+        var flipVItem = new ToggleMenuFlyoutItem { Icon = MenuIcon("flipVImage"), Text = info.Mixed.Contains("flipV") ? "垂直翻转  —" : "垂直翻转", IsChecked = !info.Mixed.Contains("flipV") && info.FlipV };
         flipVItem.Click += (_, _) => _ipcRouter.SendNotification("editor.imageOp", new { op = "flipV" });
         flipMf.Items.Add(flipHItem);
         flipMf.Items.Add(flipVItem);
@@ -80,26 +94,29 @@ public sealed partial class MainWindow
         SecSep();
 
         // 宿主侧直接做的项（已有绝对路径）：复制图片 / 复制路径 / 在资源管理器中显示。
-        sc.Add(ImageHostBtn("复制图片", "", () => _ = CopyImageToClipboardAsync(abs), hasFile));
-        sc.Add(ImageHostBtn("复制图片路径", "", () => CopyTextToClipboard(abs), hasFile));
-        sc.Add(ImageHostBtn("在资源管理器中显示", "", () => RevealImageInExplorer(abs), hasFile));
+        sc.Add(ImageHostBtn(multiple ? "复制选中图片" : "复制图片", "",
+            () => _ipcRouter.SendNotification("editor.imageOp", new { op = "copy", contextId = info.ContextId })));
+        var copyPaths = ImageHostBtn("复制图片路径", "", () => CopyTextToClipboard(string.Join(Environment.NewLine, info.Paths)), info.Paths.Length > 0);
+        copyPaths.Icon = Mica.Controls.FileIcons.Create("copyPath");
+        sc.Add(copyPaths);
+        sc.Add(ImageHostBtn("在资源管理器中显示", "", () => RevealImagesInExplorer(info.Paths), info.Paths.Any(File.Exists)));
 
         // 替换：二级菜单「从文件 / 从剪贴板」（对标 Word）。网络/base64 图也可替换（落成本地图）。
-        var replaceSub = new AppBarButton { Label = "替换图片", Icon = AppIcon("") };
+        var replaceSub = new AppBarButton { Label = "替换图片", Icon = MenuIcon("imageReplace") };
         var replaceMf = Unbounded(new MenuFlyout());
-        var fromFile = new MenuFlyoutItem { Text = "从文件" };
-        fromFile.Click += (_, _) => _ = ReplaceImageFromFileAsync();
+        var fromFile = new MenuFlyoutItem { Text = "从文件", Icon = AppIcon("\uE8B7") };
+        fromFile.Click += (_, _) => _ = grouped ? ReplaceGalleryImagesAsync(info.ContextId) : ReplaceImageFromFileAsync(info.ContextId);
         replaceMf.Items.Add(fromFile);
-        var fromClip = new MenuFlyoutItem { Text = "从剪贴板", IsEnabled = ClipboardHasImage() };
-        fromClip.Click += (_, _) => _ = ReplaceImageFromClipboardAsync();
+        var fromClip = new MenuFlyoutItem { Text = "从剪贴板", Icon = AppIcon("\uE77F") };
+        fromClip.Click += (_, _) => _ipcRouter.SendNotification("editor.imageOp", new { op = "pasteImages", contextId = info.ContextId });
         replaceMf.Items.Add(fromClip);
         replaceSub.Flyout = replaceMf;
         sc.Add(replaceSub);
         SecSep();
 
-        sc.Add(ImageHostBtn("删除图片", "", () => _ipcRouter.SendNotification("editor.imageOp", new { op = "delete" })));
+        sc.Add(ImageHostBtn(grouped ? "从图册移除" : "删除图片", "", () => _ipcRouter.SendNotification("editor.imageOp", new { op = "delete" })));
 
-        flyout.ShowAt(EditorHost, new FlyoutShowOptions { Position = new Point(info.X, info.Y) });
+        ShowEditorContextMenu(flyout, info.X, info.Y);
     }
 
     // ===== 图片菜单项工厂 =====
@@ -127,42 +144,52 @@ public sealed partial class MainWindow
         return b;
     }
 
-    // 「大小」子 Flyout：自适应开关 + 宽度百分比滑块。拖动只预览（改实时 DOM、不提交）、停手/关闭才提交，防卡顿
+    // 「大小」子 Flyout：宽度模式选择 + 宽度百分比滑块。拖动只预览（改实时 DOM、不提交）、停手/关闭才提交，防卡顿
     // （沿用原浮条 input 预览 / change 提交套路，见 imageSetup.runImageOp 的 'preview' 分支）。
     private Flyout BuildImageWidthFlyout(string currentWidth)
     {
         var flyout = Unbounded(new Flyout());
         var panel = new StackPanel { Spacing = 8, Padding = new Thickness(8), Width = 220 };
 
-        // 解析当前宽度：百分比 → 关自适应、滑块到该值；空/非% → 开自适应、滑块默认 60。
+        // 解析当前宽度：百分比 → 指定百分比；空/非% → 自适应，滑块默认 60。
         int pct = 60; bool auto = true;
         if (!string.IsNullOrEmpty(currentWidth) && currentWidth.EndsWith("%")
             && int.TryParse(currentWidth.TrimEnd('%'), out var p))
         { pct = Math.Clamp(p, 10, 100); auto = false; }
 
-        var toggle = new ToggleSwitch { OnContent = "自适应", OffContent = "指定百分比", IsOn = auto };
+        // 两种宽度模式是互斥选项，不用开关表达。
+        // 同行展示互斥模式，与下面的数值调节留出层次。
+        var mode = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Margin = new Thickness(0, 0, 0, 8) };
+        var automatic = new RadioButton { Content = "自适应", MinWidth = 0, IsChecked = auto };
+        var percentage = new RadioButton { Content = "指定百分比", MinWidth = 0, IsChecked = !auto };
+        mode.Children.Add(automatic);
+        mode.Children.Add(percentage);
         var slider = new Slider { Minimum = 10, Maximum = 100, StepFrequency = 5, Value = pct, IsEnabled = !auto, Header = "显示宽度（占行宽 %）" };
 
-        // 滑块拖动：实时预览 + 防抖提交（见 WireLiveSlider）。自适应开关单独提交。
+        // 滑块拖动：实时预览 + 防抖提交（见 WireLiveSlider）。模式选择单独提交。
         WireLiveSlider(slider, flyout,
             v => _ipcRouter.SendNotification("editor.imageOp", new { op = "preview", key = "width", value = $"{v}%" }),
             v => _ipcRouter.SendNotification("editor.imageOp", new { op = "width", value = $"{v}%" }),
-            () => !toggle.IsOn); // 自适应时滑块禁用、不提交宽度
-        toggle.Toggled += (_, _) =>
+            () => percentage.IsChecked == true); // 自适应时滑块禁用、不提交宽度
+        automatic.Checked += (_, _) =>
         {
-            slider.IsEnabled = !toggle.IsOn;
-            if (toggle.IsOn) _ipcRouter.SendNotification("editor.imageOp", new { op = "width", value = "" }); // 自适应
-            else _ipcRouter.SendNotification("editor.imageOp", new { op = "width", value = $"{(int)Math.Round(slider.Value)}%" });
+            slider.IsEnabled = false;
+            _ipcRouter.SendNotification("editor.imageOp", new { op = "width", value = "" });
+        };
+        percentage.Checked += (_, _) =>
+        {
+            slider.IsEnabled = true;
+            _ipcRouter.SendNotification("editor.imageOp", new { op = "width", value = $"{(int)Math.Round(slider.Value)}%" });
         };
 
-        panel.Children.Add(toggle);
+        panel.Children.Add(mode);
         panel.Children.Add(slider);
         flyout.Content = panel;
         return flyout;
     }
 
     // 「圆角 / 边框」子 Flyout：单滑块（0..max）。拖动实时预览、停手/关闭提交。op = radius / border（既是提交 op、也是预览 key）。
-    private Flyout BuildImageSliderFlyout(string op, int min, int max, int current, string header)
+    private Flyout BuildImageSliderFlyout(string op, int min, int max, int current, string header, bool mixed = false)
     {
         var flyout = Unbounded(new Flyout());
         var panel = new StackPanel { Spacing = 6, Padding = new Thickness(8), Width = 200 };
@@ -209,6 +236,11 @@ public sealed partial class MainWindow
     private static T Unbounded<T>(T fb) where T : Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase
     {
         fb.ShouldConstrainToRootBounds = false;
+        // 子菜单沿用菜单透明度，参数面板限制透底程度；不改原生悬浮和焦点行为。
+        if (fb is MenuFlyout menu && menu.MenuFlyoutPresenterStyle is null)
+            menu.MenuFlyoutPresenterStyle = (Style)Application.Current.Resources["EditorSubmenuPresenterStyle"];
+        if (fb is Flyout flyout && flyout.FlyoutPresenterStyle is null)
+            flyout.FlyoutPresenterStyle = (Style)Application.Current.Resources["EditorInlineColorPresenterStyle"];
         return fb;
     }
 
@@ -223,13 +255,6 @@ public sealed partial class MainWindow
     private string? ActiveNoteAbsPath =>
         EditorTabs.SelectedItem is TabViewItem { Tag: string p } && !string.IsNullOrEmpty(p) ? p : null;
 
-    // 剪贴板是否有位图（决定「从剪贴板」菜单项可否点）。GetContent 偶发抛错 → 视为无。
-    private static bool ClipboardHasImage()
-    {
-        try { return Clipboard.GetContent().Contains(StandardDataFormats.Bitmap); }
-        catch { return false; }
-    }
-
     // ===== 插入图片 / 新建图册（格式▸图像 菜单 + Ctrl+Shift+I / Ctrl+Shift+G）=====
 
     // 菜单「插入图片…」点击 = 快捷键 insertImage 同一逻辑。
@@ -237,58 +262,88 @@ public sealed partial class MainWindow
     // 菜单「新建图册」点击 = 快捷键 newGallery 同一逻辑。
     private void OnNewGallery(object sender, RoutedEventArgs e) => InsertEmptyGallery();
 
-    // 插入图片：多选文件 → 逐个落盘到当前笔记 assets → 回传 editor.insertImages。
+    private async Task<(int id, string note)?> CaptureImagePlacementAsync(object options)
+    {
+        var captured = await _ipcRouter.SendRequestAsync("editor.captureImagePlacement", options);
+        if (captured is not { ValueKind: System.Text.Json.JsonValueKind.Object } value ||
+            !value.TryGetProperty("id", out var id) || !value.TryGetProperty("noteAbsPath", out var path)) return null;
+        var note = path.GetString();
+        return string.IsNullOrEmpty(note) ? null : (id.GetInt32(), note);
+    }
+
+    private async Task CompleteImagePlacementAsync(int id, List<string> srcs)
+    {
+        var response = await _ipcRouter.SendRequestAsync("editor.completeImagePlacement", new { id, srcs });
+        if (response?.TryGetProperty("applied", out var applied) != true || !applied.GetBoolean())
+            ShowOperationNotice("已取消图片插入", "文档或目标选区已经变化，请在目标位置重新插入。", InfoBarSeverity.Informational);
+    }
+
+    // 插入图片：多选文件 → 逐个落盘到当前笔记 assets → 核对已捕获的图片会话后提交。
     // web 端 placeImageSrcs 决定落点：选中图册时追加进册、否则单张普通图 / 多张自动成册。
-    private async Task InsertImagesFromFilesAsync()
+    private async Task InsertImagesFromFilesAsync(int? targetGalleryPos = null)
     {
         if (!InEditorView) return;
         var noteAbs = ActiveNoteAbsPath;
         if (noteAbs is null) return;
         try
         {
+            var placement = await CaptureImagePlacementAsync(new { targetGalleryPos });
+            if (placement == null) return;
+            noteAbs = placement.Value.note;
             var paths = await PickImagePathsAsync();
             if (paths.Count == 0) return; // 用户取消
-            var root = _settings.ResolveNotebookRoot(noteAbs);
+            var root = _settings.ResolveStorageRoot(noteAbs);
+            var mode = _settings.ResolveImageStorageMode(noteAbs);
             var srcs = new List<string>();
             foreach (var path in paths)
             {
-                var bytes = await File.ReadAllBytesAsync(path);
-                var ext = System.IO.Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
-                if (string.IsNullOrEmpty(ext)) ext = "png";
-                var src = await _fileService.SavePastedImageAsync(
-                    noteAbs, root, bytes, ext, System.IO.Path.GetFileName(path), _settings.ImageStorageMode);
-                if (!string.IsNullOrEmpty(src)) srcs.Add(src);
+                var src = await _fileService.SaveImageFromFileAsync(noteAbs, root, path, mode);
+                if (string.IsNullOrEmpty(src)) throw new IOException("图片未能全部保存，已取消插入。");
+                srcs.Add(src);
             }
-            if (srcs.Count > 0) _ipcRouter.SendNotification("editor.insertImages", new { srcs });
+            if (srcs.Count > 0)
+                await CompleteImagePlacementAsync(placement.Value.id, srcs);
         }
-        catch (Exception ex) { Log.Warning(ex, "插入图片失败"); }
+        catch (Exception ex) { Log.Warning(ex, "插入图片失败"); ShowOperationNotice("插入图片失败", ex.Message, InfoBarSeverity.Warning); }
     }
 
     // 从资源管理器把图片文件拖进编辑器（EditorHostView 接 XAML Drop 抛 ImagesDropped）：过滤图片 → 逐个落盘到当前
-    // 笔记 assets → 经 editor.dropImages{srcs,x,y} 回传 web，按落点(x,y)放置（命中图册则追加、否则独占一行/多张成册）。
+    // 笔记 assets → 经图片落点会话回传 web（命中图册则追加、否则独占一行/多张成册）。
     // WinUI3 未打包应用里 WebView2 转发外部拖放不可靠（一路 ⊘），故改走宿主侧落放，见 EditorHostView 类注释。
     private async void OnEditorImagesDropped(object? sender, Controls.ImagesDroppedEventArgs e)
     {
         if (!InEditorView) return;
+        var mdFiles = e.Paths
+            .Where(p => p.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && File.Exists(p))
+            .ToList();
+        if (mdFiles.Count > 0)
+        {
+            await OpenMarkdownFilesAsync(mdFiles);
+            return;
+        }
+
         var noteAbs = ActiveNoteAbsPath;
         if (noteAbs is null) return;
         try
         {
-            var root = _settings.ResolveNotebookRoot(noteAbs);
+            var placement = await CaptureImagePlacementAsync(new { x = e.X, y = e.Y });
+            if (placement == null) return;
+            noteAbs = placement.Value.note;
+            var root = _settings.ResolveStorageRoot(noteAbs);
+            var mode = _settings.ResolveImageStorageMode(noteAbs);
             var srcs = new List<string>();
             foreach (var path in e.Paths)
             {
                 var ext = System.IO.Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
                 if (!IsSupportedImageExt(ext)) continue; // 只收图片，忽略其它文件
-                var bytes = await File.ReadAllBytesAsync(path);
-                var src = await _fileService.SavePastedImageAsync(
-                    noteAbs, root, bytes, ext, System.IO.Path.GetFileName(path), _settings.ImageStorageMode);
-                if (!string.IsNullOrEmpty(src)) srcs.Add(src);
+                var src = await _fileService.SaveImageFromFileAsync(noteAbs, root, path, mode);
+                if (string.IsNullOrEmpty(src)) throw new IOException("图片未能全部保存，已取消插入。");
+                srcs.Add(src);
             }
             if (srcs.Count > 0)
-                _ipcRouter.SendNotification("editor.dropImages", new { srcs, x = e.X, y = e.Y });
+                await CompleteImagePlacementAsync(placement.Value.id, srcs);
         }
-        catch (Exception ex) { Log.Warning(ex, "拖入图片失败"); }
+        catch (Exception ex) { Log.Warning(ex, "拖入图片失败"); ShowOperationNotice("拖入图片失败", ex.Message, InfoBarSeverity.Warning); }
     }
 
     // 拖入文件是否为受支持的图片（按扩展名；与显示管道 ContentTypeFor 支持的格式一致）。
@@ -305,29 +360,33 @@ public sealed partial class MainWindow
         _ipcRouter.SendNotification("editor.newGallery", new { });
     }
 
-    // 粘贴剪贴板图片（空图册占位「粘贴」按钮 → host.shortcut pasteImage）：落盘后 editor.insertImages 落点（选中图册则追加）。
-    private async Task InsertImageFromClipboardAsync()
+    // 粘贴剪贴板图片（空图册占位「粘贴」按钮 → host.shortcut pasteImage）：复用 Web 的统一原生剪贴板读取入口。
+    private Task InsertImageFromClipboardAsync(int? targetGalleryPos = null)
     {
-        if (!InEditorView) return;
-        var noteAbs = ActiveNoteAbsPath;
-        if (noteAbs is null) return;
-        try
-        {
-            var img = await ReadClipboardImageAsync();
-            if (img is null) return; // 剪贴板无位图
-            var root = _settings.ResolveNotebookRoot(noteAbs);
-            var src = await _fileService.SavePastedImageAsync(
-                noteAbs, root, img.Value.bytes, img.Value.ext, $"clipboard.{img.Value.ext}", _settings.ImageStorageMode);
-            if (!string.IsNullOrEmpty(src)) _ipcRouter.SendNotification("editor.insertImages", new { srcs = new[] { src } });
-        }
-        catch (Exception ex) { Log.Warning(ex, "粘贴图片失败"); }
+        if (InEditorView) _ipcRouter.SendNotification("editor.pasteImages", new { targetGalleryPos });
+        return Task.CompletedTask;
     }
 
-    // 读剪贴板位图 → (字节, 扩展名)；无位图返回 null。供「替换·从剪贴板」与「图册占位·粘贴」共用。
-    private static async Task<(byte[] bytes, string ext)?> ReadClipboardImageAsync()
+    // 资源管理器复制图片时只提供 StorageItems，不保证同时提供 Bitmap，也不会进入 Win+V 历史。
+    // 先按文件列表读取全部受支持图片；没有文件项时再读普通位图。
+    private static async Task<List<(byte[] bytes, string ext, string sourceName)>> ReadClipboardImagesAsync(DataPackageView? snapshot = null)
     {
-        var view = Clipboard.GetContent();
-        if (!view.Contains(StandardDataFormats.Bitmap)) return null;
+        var result = new List<(byte[] bytes, string ext, string sourceName)>();
+        var view = snapshot ?? Clipboard.GetContent();
+        if (view.Contains(StandardDataFormats.StorageItems))
+        {
+            var items = await view.GetStorageItemsAsync();
+            foreach (var item in items)
+            {
+                if (item is not Windows.Storage.StorageFile file || string.IsNullOrEmpty(file.Path)) continue;
+                var storageExt = Path.GetExtension(file.Path).TrimStart('.').ToLowerInvariant();
+                if (!IsSupportedImageExt(storageExt)) continue;
+                result.Add((await File.ReadAllBytesAsync(file.Path), storageExt, file.Name));
+            }
+            if (result.Count > 0) return result;
+        }
+
+        if (!view.Contains(StandardDataFormats.Bitmap)) return result;
         var bmpRef = await view.GetBitmapAsync();
         using var stream = await bmpRef.OpenReadAsync();
         var ext = stream.ContentType switch
@@ -342,10 +401,68 @@ public sealed partial class MainWindow
         using var reader = new DataReader(stream);
         await reader.LoadAsync((uint)stream.Size);
         reader.ReadBytes(bytes);
-        return (bytes, ext);
+        result.Add((bytes, ext, $"clipboard.{ext}"));
+        return result;
     }
 
-    private async Task ReplaceImageFromFileAsync()
+    private async Task ReplaceGalleryImagesAsync(int contextId)
+    {
+        var noteAbs = ActiveNoteAbsPath;
+        if (!InEditorView || noteAbs is null) return;
+        try
+        {
+            var paths = await PickImagePathsAsync();
+            if (paths.Count == 0) return;
+            var root = _settings.ResolveStorageRoot(noteAbs);
+            var mode = _settings.ResolveImageStorageMode(noteAbs);
+            var srcs = new List<string>();
+            foreach (var path in paths)
+            {
+                var src = await _fileService.SaveImageFromFileAsync(noteAbs, root, path, mode);
+                if (string.IsNullOrEmpty(src)) return;
+                srcs.Add(src);
+            }
+            if (ActiveNoteAbsPath == noteAbs)
+                _ipcRouter.SendNotification("editor.imageOp", new { op = "replaceMany", contextId, srcs });
+        }
+        catch (Exception ex) { Log.Warning(ex, "替换图册选中图片失败"); }
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr ILCreateFromPathW(string path);
+    [DllImport("shell32.dll")]
+    private static extern IntPtr ILFindLastID(IntPtr pidl);
+    [DllImport("shell32.dll")]
+    private static extern int SHOpenFolderAndSelectItems(IntPtr folder, uint count, [In] IntPtr[] items, uint flags);
+
+    // 每个目录只调用一次 Shell，多张同目录图片在同一窗口内选中。
+    private static void RevealImagesInExplorer(string[] paths)
+    {
+        foreach (var group in paths.Where(File.Exists).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase)
+            .GroupBy(Path.GetDirectoryName, StringComparer.OrdinalIgnoreCase))
+        {
+            var allocated = new List<IntPtr>();
+            try
+            {
+                var folder = ILCreateFromPathW(group.Key!);
+                allocated.Add(folder);
+                if (folder == IntPtr.Zero) continue;
+                var items = new List<IntPtr>();
+                foreach (var path in group)
+                {
+                    var pidl = ILCreateFromPathW(path);
+                    if (pidl == IntPtr.Zero) continue;
+                    allocated.Add(pidl);
+                    items.Add(ILFindLastID(pidl));
+                }
+                if (items.Count > 0) Marshal.ThrowExceptionForHR(SHOpenFolderAndSelectItems(folder, (uint)items.Count, items.ToArray(), 0));
+            }
+            catch (Exception ex) { Log.Warning(ex, "定位图片失败"); }
+            finally { foreach (var pidl in allocated) if (pidl != IntPtr.Zero) Marshal.FreeCoTaskMem(pidl); }
+        }
+    }
+
+    private async Task ReplaceImageFromFileAsync(int contextId)
     {
         if (!InEditorView) return;
         var noteAbs = ActiveNoteAbsPath;
@@ -354,64 +471,26 @@ public sealed partial class MainWindow
         {
             var path = await PickImagePathAsync();
             if (string.IsNullOrEmpty(path)) return; // 用户取消
-            var bytes = await File.ReadAllBytesAsync(path);
-            var ext = System.IO.Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
-            if (string.IsNullOrEmpty(ext)) ext = "png";
-            await ApplyReplaceAsync(noteAbs, bytes, ext, System.IO.Path.GetFileName(path));
+            var root = _settings.ResolveStorageRoot(noteAbs);
+            var mode = _settings.ResolveImageStorageMode(noteAbs);
+            var src = await _fileService.SaveImageFromFileAsync(noteAbs, root, path, mode);
+            if (ActiveNoteAbsPath == noteAbs)
+                _ipcRouter.SendNotification("editor.imageOp", new { op = "replace", src, contextId });
         }
         catch (Exception ex) { Log.Warning(ex, "替换图片(从文件)失败"); }
     }
 
-    private async Task ReplaceImageFromClipboardAsync()
-    {
-        if (!InEditorView) return;
-        var noteAbs = ActiveNoteAbsPath;
-        if (noteAbs is null) return;
-        try
-        {
-            var img = await ReadClipboardImageAsync();
-            if (img is null) return;
-            await ApplyReplaceAsync(noteAbs, img.Value.bytes, img.Value.ext, $"clipboard.{img.Value.ext}");
-        }
-        catch (Exception ex) { Log.Warning(ex, "替换图片(从剪贴板)失败"); }
-    }
-
     // 落盘 + 回传新 src（两个来源共用）。
-    private async Task ApplyReplaceAsync(string noteAbs, byte[] bytes, string ext, string? sourceName)
+    private async Task ApplyReplaceAsync(string noteAbs, byte[] bytes, string ext, string? sourceName, int contextId)
     {
-        var root = _settings.ResolveNotebookRoot(noteAbs);
+        var root = _settings.ResolveStorageRoot(noteAbs);
+        var mode = _settings.ResolveImageStorageMode(noteAbs);
         var src = await _fileService.SavePastedImageAsync(
-            noteAbs, root, bytes, ext, sourceName, _settings.ImageStorageMode);
-        _ipcRouter.SendNotification("editor.imageOp", new { op = "replace", src });
+            noteAbs, root, bytes, ext, sourceName, mode);
+        if (ActiveNoteAbsPath == noteAbs)
+            _ipcRouter.SendNotification("editor.imageOp", new { op = "replace", src, contextId });
     }
 
     // 复制图片路径用 FileTree 的 CopyTextToClipboard（纯文本复制），不再重复定义。
 
-    // 在资源管理器中定位选中该图片文件（explorer /select，区别于 Sidebar.RevealInExplorer 的「打开路径」）。
-    private static void RevealImageInExplorer(string abs)
-    {
-        try
-        {
-            if (!File.Exists(abs)) return;
-            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{abs}\"") { UseShellExecute = true });
-        }
-        catch (Exception ex) { Log.Warning(ex, "在资源管理器中显示图片失败: {Path}", abs); }
-    }
-
-    // 把图片本身复制到剪贴板。用 StorageFile + CreateFromFile 提供位图，并附「文件」格式，最后 Flush 让内容在应用
-    // 退出后仍留在系统剪贴板（用户反馈 4「复制后粘不出、系统剪贴板也空」——之前 MemoryStream 流方式部分场景不生效）。
-    private static async System.Threading.Tasks.Task CopyImageToClipboardAsync(string abs)
-    {
-        try
-        {
-            if (!File.Exists(abs)) return;
-            var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(abs);
-            var dp = new DataPackage();
-            dp.SetBitmap(RandomAccessStreamReference.CreateFromFile(file)); // 位图：粘进编辑器/聊天框
-            dp.SetStorageItems(new[] { file });                            // 文件：粘进资源管理器
-            Clipboard.SetContent(dp);
-            Clipboard.Flush();
-        }
-        catch (Exception ex) { Log.Warning(ex, "复制图片到剪贴板失败: {Path}", abs); }
-    }
 }

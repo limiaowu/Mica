@@ -1,7 +1,22 @@
-import { Editor, rootCtx, defaultValueCtx, editorViewCtx, editorViewOptionsCtx, serializerCtx, parserCtx } from '@milkdown/core';
+import { mapSourceOffset, mapUnchangedSourceRange } from './core/sourceOffsetMapping';
+import { clearInlineViewportHint, prepareInlineViewport, inlineSourceRefreshMeta, normalizeSourceTextblock } from './inlineSource';
+import { RecentCache } from './core/recentCache';
+import { createHeadingIdPlugin } from './core/headingIds';
+import { clearWindowedStateHint, createBlockWindowingPlugin, createWindowedBlockView, createWindowedTableView, windowCodeBlockView, pinWindowedPosition, prepareWindowedState } from './core/blockWindowing';
+import { serializedDocument, rememberSerializedDocument, sourceBlocks, blockAtSource, blockAtProse, liftSelection, warmSourceBlocks, reuseCheckpointSerialization, reuseSourceBlockTexts, rememberSourceTextChange } from './core/sourcePositionIndex';
+
+import {
+  Editor,
+  rootCtx,
+  defaultValueCtx,
+  editorViewCtx,
+  editorViewOptionsCtx,
+  serializerCtx,
+  parserCtx,
+  remarkStringifyOptionsCtx,
+} from '@milkdown/core';
 import { commonmark } from '@milkdown/preset-commonmark';
 import {
-  toggleStrongCommand,
   toggleEmphasisCommand,
   wrapInHeadingCommand,
   turnIntoTextCommand,
@@ -9,12 +24,32 @@ import {
   createCodeBlockCommand,
   wrapInBulletListCommand,
   wrapInOrderedListCommand,
-  insertHrCommand,
+  bulletListSchema,
+  orderedListSchema,
+  paragraphSchema,
+  headingSchema,
+  codeBlockSchema,
+  headingIdGenerator,
+  syncHeadingIdPlugin,
+  blockquoteSchema,
+  hardbreakSchema,
+  emphasisAttr,
+  emphasisSchema,
+  emphasisStarInputRule,
+  emphasisUnderscoreInputRule,
+  emphasisKeymap,
+  strongAttr,
+  strongSchema,
+  strongInputRule,
+  strongKeymap,
+  toggleStrongCommand,
+  linkAttr,
+  linkSchema,
+  toggleLinkCommand,
+  updateLinkCommand,
 } from '@milkdown/preset-commonmark';
-// 行内代码 = 原子节点（与行内公式同构，共用 inlineEmbedView 三态 nodeView）。原子节点的光标语义干净
-// （节点前/后是清晰的文本位置、方向键整体跳过、不会像 code 标记那样卡在边界/进不去 a`c`b 的缝），这正是
-// 标记方案的致命伤。为可靠对接 mdast `inlineCode`，需把 commonmark 自带的 inlineCode「标记」插件过滤掉
-// （否则标记与原子节点都认领 `inlineCode` 而冲突）。
+// 行内代码/公式保留完整 Markdown 源字符，mark 只负责 mdast 往返，decoration 负责所见即所得外观。
+// commonmark 自带 inlineCode mark 与 plugin-math 的 math_inline atom 会吞掉定界符，因此按引用过滤。
 import {
   inlineCodeAttr,
   inlineCodeSchema,
@@ -35,10 +70,16 @@ import {
 // 又与本项目「<br/> 是行内 HTML 换行元素」冲突，还导致源码里敲的「真·空行」不被保留。剔除后空段落
 // 序列化成真·空段，改由 micaBlankLineRemark（解析补空段 + 序列化 join 定制）做真·空行往返（见 blankLine.ts）。
 import { remarkPreserveEmptyLinePlugin } from '@milkdown/preset-commonmark';
-import { gfm } from '@milkdown/preset-gfm';
-import { toggleStrikethroughCommand } from '@milkdown/preset-gfm';
-// 全面改用 HTML 表格（见 htmlTable.ts / docs/表格HTML改造计划.md）：把 gfm 自带的表格节点/插件/输入规则/
-// 键位/命令按引用从 gfm 数组里剔除（保留删除线/任务列表/autolink 与 remarkGFM）。
+import {
+  gfm,
+  strikethroughAttr,
+  strikethroughSchema,
+  strikethroughInputRule,
+  strikethroughKeymap,
+  toggleStrikethroughCommand,
+} from '@milkdown/preset-gfm';
+// 表格采用支持合并和多表头的节点（见 htmlTable.ts）：把 gfm 自带的表格节点/插件/输入规则/
+// 键位/命令按引用从 gfm 数组里剔除（保留任务列表/autolink 与 remarkGFM；删除线改由真实文本 mark 接管）。
 import {
   tableSchema as gfmTableSchema,
   tableHeaderRowSchema as gfmTableHeaderRowSchema,
@@ -75,30 +116,60 @@ import {
   tableProsePlugins,
   parseHtmlTable,
   enforceHeaderCoverage,
-  backspaceIntoTableEnd,
-  deleteEmptyParagraphBeforeTable,
   exitTableBelow,
   backspaceInCellToPrev,
   normalizeTablePasteSlice,
   tableSelectAll,
+  createPipeTableOnEnter,
+  addTableRowBelow,
+  handleTableTab,
 } from './htmlTable';
 import { isInTable } from '@milkdown/prose/tables';
 import { history } from '@milkdown/plugin-history';
 import { undoCommand, redoCommand } from '@milkdown/plugin-history';
-import { listener, listenerCtx } from '@milkdown/plugin-listener';
-import { clipboard } from '@milkdown/plugin-clipboard';
+import { closeHistory, redo, undo } from '@milkdown/prose/history';
+import { createDocumentEventsPlugin } from './core/documentEvents';
+import { clipboard } from './clipboard';
 import { trailing } from '@milkdown/plugin-trailing';
-import { math, mathBlockSchema, mathInlineSchema } from '@milkdown/plugin-math'; // KaTeX 公式：$...$ 行内、$$ 围栏块级
-import { codeBlockComponent, codeBlockConfig } from '@milkdown/components/code-block'; // CodeMirror 6 代码块
-import { languages } from '@codemirror/language-data';                         // 语言选择器列表 + 语法按需懒加载
+import { math, mathBlockSchema, mathInlineSchema, mathInlineInputRule } from '@milkdown/plugin-math'; // 行内公式由 Mica 真实文本 mark 接管，插件仅保留块公式
+import { codeBlockComponent, codeBlockConfig, codeBlockView } from '@milkdown/components/code-block'; // CodeMirror 6 代码块
 import { buildCodeMirrorExtensions, codeBlockIcons } from './codeSetup';
-import { createMathBlockView, renderMathInline, renderMathPreview } from './mathView';
-import { createInlineEmbedView, setNextOpenAtStart } from './inlineEmbedView'; // 行内公式/行内代码共用可编辑 nodeView（三态显露）
+import { codeLanguagePicker, codeLanguages } from './codeLanguagePicker';
+import {
+  createMathBlockView,
+  getActiveMathBlockCursor,
+  requestMathBlockAutoEdit,
+  requestMathBlockCursorRestore,
+} from './mathView';
+import {
+  inlineCodeSourceMark,
+  inlineMathSourceMark,
+  inlineHtmlSourceMark,
+  inlineFormatMarkerMark,
+  inlineEscapeSourceMark,
+  inlineRawPunctuationMark,
+  inlineStrikethroughSourceMark,
+  inlineLinkSourceMark,
+  inlineSourceRemark,
+  inlineStrongSourceMark,
+  inlineEmphasisSourceMark,
+  inlineSourcePlugin,
+  beginInlineSourceComposition,
+  endInlineSourceComposition,
+  insertInlineSource,
+  insertLinkSource,
+  transformPastedLinkHTML,
+  pasteStandaloneLink,
+  linkTitlePlugin,
+  getContextLink,
+} from './inlineSource';
 import {
   imageNode,
   micaImageRemark,
   imageInputRule,
   setImageBaseDir,
+  imageAbsPath,
+  imageDisplayUrl,
   buildImageNode,
   createImageNodeView,
 } from './imageNode'; // 图片节点（替换 commonmark image）+ 显示 URL 基准目录 + NodeView（原地改样式不重载）
@@ -111,49 +182,202 @@ import {
   imageGroupActiveKey,
   buildImageGroupNode,
   defaultImage,
-  insertImagesInGroup,
+  placeImagesInGallery,
   getActiveGroupImage,
   getGroupSelection,
+  normalizeRows,
   deleteGroupImages,
-} from './imageGroup'; // 图片组容器节点（第四期：行内 atom，子图存 attrs.images；NodeView 自掌 DOM）
-import { galleryRegistry, imageDropKey } from './imageDrag'; // 图册登记表 + 文档落点占位条位置 key
+} from './imageGroup'; // 图册块节点：子图存 attrs.images，NodeView 负责组内交互
+import { galleryRegistry } from './imageDrag'; // 外部图片文件落到图册时的 DOM→节点位置登记表
 import {
   htmlBlockNode,
-  htmlInlineNode,
   micaHtmlRemark,
   createHtmlBlockView,
-  createHtmlInlineView,
-  htmlPairedInputRule,
-  htmlSelfCloseInputRule,
-  htmlBrInputRule,
+  htmlBlockInputRule,
+  htmlOpenBlockInputRule,
+  htmlBlockAutoConvertPlugin,
   htmlCloseTagInputRule,
   detailsNode,
   detailsSummaryNode,
   createDetailsView,
-} from './htmlNode'; // 通用 HTML：块级/行内自定义节点 + 渲染 NodeView + remark 接管 + 即时输入规则（对标 Typora）
-import { micaBlankLineRemark } from './blankLine'; // 源码模式空行保真：解析补空段 + 序列化定制 join（对标 Typora）
+  normalizeDetailsMarkdownForParsing,
+} from './htmlNode'; // 通用 HTML：块级节点 + 行内真实源码 + remark 接管 + 闭合标签补全
+import { micaBlankLineRemark, micaWhitespaceSchema } from './blankLine'; // 源码模式空行保真：解析补空段 + 序列化定制 join（对标 Typora）
+import { micaTaskListItemSchema, micaTightListRemark } from './listPolicy'; // 所有列表统一紧凑；空任务与任务块在 list_item 写出阶段保真
 import { setupTableContextMenu } from './tableSetup'; // 表格右键菜单（增删行列/对齐/删表）
-import { setupImageContextMenu } from './imageSetup'; // 图片右键菜单（复制/路径/资源管理器/对齐/删除）
+import { setupImageContextMenu } from './imageSetup'; // 图片复制 + 右键菜单
+import { setupTextContextMenu, runContextClipboard, setAutomaticSelectionMenu, setContextLoadPending } from './editorContextMenu';
+import { DOCUMENT_SLICE_FORMAT, readEditorClipboard, writeEditorClipboard, writeDocumentClipboard,
+  setImageClipboardHandlers, reportClipboardIssue } from './nativeClipboard';
 import { setupTableToolbar } from './tableToolbar'; // 表格非缩放浮层 + 行/列拖动重排管理（浮条已下线，仅 reorder）
-import { getMarkdown, $prose, $view, $nodeSchema } from '@milkdown/utils';
+import { getMarkdown, $prose, $view } from '@milkdown/utils';
 import { Fragment, Slice } from '@milkdown/prose/model';
 import type { Node as ProseNode } from '@milkdown/prose/model';
-import { selectAll } from '@milkdown/prose/commands';
-import { wrapInList } from '@milkdown/prose/schema-list'; // 任务列表：先包无序列表再设 checked
+import { liftListItem, splitListItem, wrapInList } from '@milkdown/prose/schema-list'; // 任务列表：先包无序列表再设 checked
 import { keymap } from '@milkdown/prose/keymap';
-import { InputRule, inputRules } from '@milkdown/prose/inputrules'; // 行内代码「`x` 闭合反引号 → 原子节点」输入规则
+import { inputRules } from '@milkdown/prose/inputrules';
 import { gapCursor } from '@milkdown/prose/gapcursor'; // 让光标能停到块（代码块/公式块）上下空隙，可在首行块前另起一行
-import { TextSelection, NodeSelection, Selection, Plugin, PluginKey } from '@milkdown/prose/state';
+import { AllSelection, TextSelection, NodeSelection, Selection, Plugin, PluginKey, EditorState as ProseEditorState } from '@milkdown/prose/state';
 import type { Command, EditorState, Transaction } from '@milkdown/prose/state';
+import { baseKeymap, lift, splitBlock } from '@milkdown/prose/commands';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
+import * as proseViewModule from '@milkdown/prose/view';
 import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
-import { notifyContentChange, notifyStats, notifyOutline, notify, request } from '../ipc/bridge';
-import { createSourceView, getSourceDoc, setSourceDoc } from './sourceMode'; // 源代码模式 = CodeMirror 6（行号/语法高亮）
-import type { EditorView as CmEditorView } from '@codemirror/view';
+import { createEditorInputRouter } from './core/editorInputRouter';
+import {
+  BlockEdgeSelection,
+  BlockRangeSelection,
+  blockEdgeAnchorRect,
+  createBlockEdgeSelection,
+  createBlockBoundaryPlugin,
+  enterBeforeBoundaryListItem,
+  handleBlockBoundaryArrow,
+  handleBlockBoundaryBackspace,
+  handleBlockBoundaryDelete,
+  handleBlockBoundaryEnter,
+  handleBlockBoundaryTextInput,
+  isBoundaryBlock,
+  singleSelectedBoundaryBlock,
+  deleteBlockRangeSelection,
+  deleteContextBlock,
+  materializeBlockEdge,
+  exitBlockBelow,
+  refreshBlockBoundaryVisuals,
+  setBlockDeleteConfirmTypes,
+} from './core/blockBoundary';
+import {
+  convertCurrentListType,
+  insertEmptyListItemBeside,
+  indentCurrentListItem,
+  isTaskCheckboxHit,
+  liftEmptyListItemOnBackspace,
+  liftEmptyListItemOnEnter,
+  listItemContextAt,
+  outdentCurrentListItem,
+  pasteStructuredContentIntoEmptyList,
+  wrapSelectionInOrderedList,
+  wrapSelectedBlocksInList,
+} from './core/listStructure';
+import { pasteWindowsPathLiterally } from './core/clipboardPipeline';
+import {
+  beginViewportGeometry,
+  cancelViewportRestore,
+  createEditorScrollPolicy,
+  restoreViewportBookmark,
+} from './core/scrollCoordinator';
+import { collectHeadings, headingElement, headingSourceMap, notifyActiveHeading, flashHeading } from './outline';
+import type { HeadingTarget } from './outline';
+import type { ViewportBookmark } from './core/scrollCoordinator';
+import { notifyContentChange, notify, request } from '../ipc/bridge';
+import { createSourceView, getSourceDoc, setSourceDoc, flushSourceComposition, runLocalSourceHistory, hasLocalSourceHistory, resetSourceHistory, setSourceLineNumberMode, type SourceLineNumberMode } from './sourceMode';
+import { runSourceFormat, insertSourceBlock } from './sourceCommands';
+import { EditorView as CmEditorView } from '@codemirror/view';
+import { createDocumentToolsPlugin, isSourceOutlineReady, refreshDocumentTools, setupDocumentTools, sourceHeadingCount, sourceHeadingIndexAt, sourceHeadingOffset } from './documentTools';
 
 let currentRelPath: string | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let editorInstance: Editor | null = null;
+// editor.load 的共享编辑器重建期间不接受异步图片粘贴。否则用户刚切标签时，剪贴板事件可能仍落在
+// 上一份 DOM 上，图片却被写入下一份（或反之）。由 main.ts 的有序加载器维护。
+let editorLoadPending = false;
+let documentSession = '';
+let documentSavePaused = false;
+export function setDocumentSavePaused(session: string, paused: boolean) {
+  if (session !== documentSession) return;
+  documentSavePaused = paused;
+  if (paused && debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+}
+let originalSessionBody = '';
+let originalSessionDoc: ProseNode | null = null;
+let documentEdit = 0;
+let lastSessionBody = '';
+let lastSnapshotDoc: ProseNode | null = null;
+let lastSnapshotBody = '';
+let renderDerivationTimer: ReturnType<typeof setTimeout> | null = null;
+let deletingWithHeldKey = false;
+window.addEventListener('keydown', event => {
+  if (event.key === 'Backspace' || event.key === 'Delete') deletingWithHeldKey = true;
+}, true);
+window.addEventListener('keyup', event => {
+  if (event.key !== 'Backspace' && event.key !== 'Delete') return;
+  deletingWithHeldKey = false;
+  if (renderDerivationTimer) scheduleRenderDerivations();
+}, true);
+window.addEventListener('blur', () => {
+  deletingWithHeldKey = false;
+  if (renderDerivationTimer) scheduleRenderDerivations();
+});
+const parsedDocumentCache = new RecentCache<string, { body: string; doc: ProseNode }>(4);
+function cacheParsedDocument(relPath: string | null, body: string, doc: ProseNode | null): void {
+  if (relPath && doc) parsedDocumentCache.set(relPath, { body, doc });
+}
+function trackSessionBody(body: string) {
+  if (body !== lastSessionBody) { lastSessionBody = body; documentEdit++; }
+  return documentEdit;
+}
+
+// 保存与冲突快照共用取值规则。未编辑的文档保留磁盘原文，避免仅解析规范化就改盘。
+export function captureDocumentSession() {
+  const doc = proseView?.state.doc ?? null;
+  const body = sourceMode && sourceView
+    ? getSourceDoc(sourceView) === sourcePresentationBody && doc === lastSnapshotDoc ? lastSnapshotBody
+      : originalSessionDoc && doc?.eq(originalSessionDoc) && getSourceDoc(sourceView) === sourcePresentationBody
+        ? originalSessionBody : getSourceDoc(sourceView)
+    : doc && lastSnapshotDoc === doc ? lastSnapshotBody
+    : doc && originalSessionDoc && doc.eq(originalSessionDoc) ? originalSessionBody
+    : doc && editorInstance
+      ? editorInstance.action((ctx) => serializedDocument(doc, ctx.get(serializerCtx)))
+      : originalSessionBody;
+  lastSnapshotDoc = doc; lastSnapshotBody = body;
+  cacheParsedDocument(currentRelPath, body, doc);
+  return { relPath: currentRelPath, body, session: documentSession, edit: trackSessionBody(body) };
+}
+// WebView 失焦时可能缺少 compositionend。只在输入目标确实失焦后等待浏览器提交，
+// 不能用超时强行结束仍在编辑器内进行的组合输入。
+export async function settleDocumentInput(): Promise<boolean> {
+  const owner = compositionOwner;
+  const epoch = compositionEpoch;
+  if (!composing) return true;
+  if (owner?.isConnected && document.hasFocus() && owner.contains(document.activeElement)) return false;
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  if (!composing) return true;
+  if (epoch !== compositionEpoch || owner !== compositionOwner) return false;
+  if (owner?.isConnected && document.hasFocus() && owner.contains(document.activeElement)) return false;
+  // PM 的 blur 仅处理焦点样式，不提交其 DOM observer。复用当前 PM 版本导出的收尾入口，
+  // 避免伪造 compositionend，也不直接改内部 composing 字段。
+  if (proseView?.composing) {
+    (proseViewModule as unknown as { __endComposition: (view: ProseEditorView) => void }).__endComposition(proseView);
+    endInlineSourceComposition(proseView);
+  }
+  if (sourceView) flushSourceComposition(sourceView);
+  onCompositionEnd();
+  return true;
+}
+
+export function beginDocumentSession(session: string, body: string, paused = false) {
+  if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = null;
+  if (renderDerivationTimer) clearTimeout(renderDerivationTimer);
+  renderDerivationTimer = null;
+  composing = false;
+  compositionOwner = null;
+  compositionEpoch++;
+  documentSession = session;
+  documentSavePaused = paused;
+  originalSessionBody = body;
+  lastSessionBody = body;
+  documentEdit = 0;
+  originalSessionDoc = null;
+  lastSnapshotDoc = null;
+}
+
+export function finishDocumentSession() {
+  originalSessionDoc = proseView?.state.doc ?? null;
+}
+
+function pageScroller(): Element {
+  return document.scrollingElement ?? document.documentElement;
+}
 // 当前 ProseMirror view（create 后缓存）。供代码块 CM 扩展跨层拿到 PM view 用（见 codeSetup）。
 let proseView: ProseEditorView | null = null;
 let lastSelection: { from: number; to: number } | null = null;
@@ -163,8 +387,10 @@ let editorFocused = false;
 let debounceMs = 500;
 // 代码块是否显示行号（来自设置，editor.config 推送）。改动需重建编辑器才作用于已有代码块。
 let showLineNumbers = true;
+let sourceLineNumberMode: SourceLineNumberMode = 'sparse';
 // 图片删除二次确认（来自设置 editor.config）。开：光标在图前/后按 Backspace/Del 先标红框、再按才删；关：直接删（默认）。
 let imageDeleteConfirm = false;
+let galleryDeleteConfirm = false;
 
 // Source-code mode: the outer #editor element holds two children — a div that
 // Milkdown mounts into (WYSIWYG) and a container (.mica-source) that hosts a
@@ -177,15 +403,48 @@ let tableToolbar: { onDocChanged: () => void; onSelectionChanged: (sel?: Selecti
 let sourceEl: HTMLDivElement | null = null;       // .mica-source 容器（CodeMirror 挂载点）
 let sourceView: CmEditorView | null = null;       // 源码模式 CodeMirror 实例（按需创建）
 let sourceMode = false;
+interface SourceModeBookmark {
+  markdown: string;
+  offset: number;
+  selection: ReturnType<Selection['toJSON']>;
+}
+let sourceModeBookmark: SourceModeBookmark | null = null;
+interface SourceViewportSession {
+  proseScrollTop: number;
+  /** CodeMirror 完成首次布局后的页面滚动位置；原生滚动条拖动不一定派发网页指针事件。 */
+  sourceScrollTop: number | null;
+  bookmark: ViewportBookmark;
+  markdown: string;
+  dirty: boolean;
+  /** 最近一次真实源码编辑结束后的 CodeMirror 偏移；仅当它仍在视口内时优先于阅读关注线。 */
+  lastEditOffset: number | null;
+}
+let sourceViewportSession: SourceViewportSession | null = null;
+const editorScrollPolicy = createEditorScrollPolicy(() => [wysiwygEl, sourceEl]);
+
+const SOURCE_VIEWPORT_KEYS = new Set([
+  'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Spacebar',
+]);
+const markSourceViewportDirty = () => {
+  if (sourceMode && sourceViewportSession) sourceViewportSession.dirty = true;
+};
+window.addEventListener('wheel', event => {
+  if (!event.ctrlKey && !event.metaKey) markSourceViewportDirty();
+}, { passive: true });
+window.addEventListener('touchmove', markSourceViewportDirty, { passive: true });
+window.addEventListener('keydown', (event) => {
+  if (SOURCE_VIEWPORT_KEYS.has(event.key)) markSourceViewportDirty();
+}, true);
+// 浏览器滚动条通常不把 scroll 事件标成“用户产生”。按下右侧滚动条区域时提前令旧锚点失效。
+window.addEventListener('pointerdown', (event) => {
+  if (event.clientX >= document.documentElement.clientWidth - 20) markSourceViewportDirty();
+}, true);
 
 // Milkdown $command plugins get .run() set after editor.create()
 type CmdPlugin = { run?: (payload?: unknown) => boolean };
 
 const commandRegistry: Record<string, { cmd: CmdPlugin; payload?: unknown }> = {
-  bold: { cmd: toggleStrongCommand as unknown as CmdPlugin },
-  italic: { cmd: toggleEmphasisCommand as unknown as CmdPlugin },
-  // inlineCode 不走 registry：它是原子节点，由 executeCommand 专门处理（无选区→插空节点开编辑、有选区→包裹）。
-  strikethrough: { cmd: toggleStrikethroughCommand as unknown as CmdPlugin },
+  // inlineCode 不走 registry：executeCommand 直接插入/包裹真实反引号文本。
   heading1: { cmd: wrapInHeadingCommand as unknown as CmdPlugin, payload: 1 },
   heading2: { cmd: wrapInHeadingCommand as unknown as CmdPlugin, payload: 2 },
   heading3: { cmd: wrapInHeadingCommand as unknown as CmdPlugin, payload: 3 },
@@ -197,60 +456,26 @@ const commandRegistry: Record<string, { cmd: CmdPlugin; payload?: unknown }> = {
   codeBlock: { cmd: createCodeBlockCommand as unknown as CmdPlugin },
   bulletList: { cmd: wrapInBulletListCommand as unknown as CmdPlugin },
   orderedList: { cmd: wrapInOrderedListCommand as unknown as CmdPlugin },
-  hr: { cmd: insertHrCommand as unknown as CmdPlugin },
   // 表格不走 registry：改用 HTML 表格节点，由 insertTable() 直接建节点插入（见下）。
   undo: { cmd: undoCommand as unknown as CmdPlugin },
   redo: { cmd: redoCommand as unknown as CmdPlugin },
 };
 
-// ===== 行内代码：原子节点（替换 commonmark 的 inlineCode 标记）=====
-// 与公式 math_inline 同构：inline atom 节点、值存文本内容、parse/serialize 对接 mdast `inlineCode`。
-// 反引号由 nodeView（inlineEmbedView）渲染，故进出/选择/整体增删可靠（原子节点的光标语义干净，
-// 不会有 code 标记那种「卡在边界、a`c`b 缝里点不进」的 bug）。代价：反引号整体增删、不能单独删一个（已认可）。
-const inlineCodeNode = $nodeSchema('inline_code', () => ({
-  group: 'inline',
-  content: 'text*',
-  inline: true,
-  atom: true,
-  parseDOM: [
-    {
-      tag: 'code[data-type="inline_code"]',
-      getContent: (dom: Node, schema: import('@milkdown/prose/model').Schema) =>
-        Fragment.from(
-          schema.text((dom as HTMLElement).dataset.value ?? (dom as HTMLElement).textContent ?? ''),
-        ),
-    },
-  ],
-  toDOM: (node) => {
-    const el = document.createElement('code');
-    el.dataset.type = 'inline_code';
-    el.dataset.value = node.textContent;
-    el.textContent = node.textContent;
-    return el;
-  },
-  parseMarkdown: {
-    match: (node) => node.type === 'inlineCode',
-    runner: (state, node, type) => {
-      state.openNode(type).addText((node.value as string | undefined) ?? '').closeNode();
-    },
-  },
-  toMarkdown: {
-    match: (node) => node.type.name === 'inline_code',
-    runner: (state, node) => {
-      state.addNode('inlineCode', undefined, node.textContent);
-    },
-  },
-}));
-
 // 从 commonmark 插件数组里剔除「inlineCode 标记」那组插件（按引用过滤）。
 // 注意：$markSchema/$useKeymap 的返回值是 [ctx, schema] 这种「元组」，而 commonmark 数组是 .flat()
 // 过的——里面装的是元组里的**内部元素**、不是元组本身。故这里把数组型导出展开后再加入排除集，
-// 否则 schema/keymap 删不掉、inlineCode 标记会和上面的原子节点同时认领 mdast `inlineCode` 而冲突。
-// 同时剔除 inlineCode 标记组 + image 组（都换成自定义节点）。元组型导出展开后排除（见上注释）。
+// 否则 schema/keymap 删不掉、官方 inlineCode 标记会先吞掉真实反引号文本。
+// 同时剔除 inlineCode 标记组 + image 组。元组型导出展开后排除（见上注释）。
 const commonmarkExclusions = new Set<unknown>();
 for (const e of [
   inlineCodeAttr, inlineCodeSchema, inlineCodeInputRule, inlineCodeKeymap, toggleInlineCodeCommand,
+  emphasisAttr, emphasisSchema, emphasisStarInputRule, emphasisUnderscoreInputRule, emphasisKeymap, toggleEmphasisCommand,
+  strongAttr, strongSchema, strongInputRule, strongKeymap, toggleStrongCommand,
+  linkAttr, linkSchema, toggleLinkCommand, updateLinkCommand,
   imageAttr, imageSchema, insertImageCommand, insertImageInputRule, updateImageCommand,
+  bulletListSchema, orderedListSchema, hardbreakSchema,
+  syncHeadingIdPlugin, // DOM 锚点改用 decoration，禁止 view.update 改写语义文档。
+  // 三者由下方 Mica schema 替代：列表强制紧凑；源码单换行显示为同段换行。
   remarkPreserveEmptyLinePlugin, // 空行保真：剔除自带 <br /> 空行机制，改用真·空行（见上方导入注释 / blankLine.ts）
 ]) {
   if (Array.isArray(e)) e.forEach((x) => commonmarkExclusions.add(x));
@@ -260,10 +485,22 @@ const commonmarkFiltered = (commonmark as unknown as unknown[]).filter(
   (p) => !commonmarkExclusions.has(p),
 ) as typeof commonmark;
 
+// 行内公式使用 Mica 的真实文本 mark。保留 plugin-math 的 remark-math、块级 schema/输入规则和配置，
+// 只剔除官方 math_inline 原子节点及其输入规则。
+const mathInlineExclusions = new Set<unknown>();
+for (const e of [mathInlineSchema, mathInlineInputRule]) {
+  if (Array.isArray(e)) e.forEach((x) => mathInlineExclusions.add(x));
+  else mathInlineExclusions.add(e);
+}
+const mathNoInline = (math as unknown as unknown[]).filter(
+  (p) => !mathInlineExclusions.has(p),
+) as typeof math;
+
 // 同理从 gfm 数组里剔除「表格」那组插件（schema/plugin/输入规则/键位/命令均按引用排除，元组型展开）。
-// 保留 remarkGFM（删除线/任务列表/autolink 仍需）、删除线 mark/命令、任务列表扩展。
+// 保留 remarkGFM（删除线 mdast、任务列表、autolink 仍需），剔除官方删除线 mark/命令与表格扩展。
 const gfmTableExclusions = new Set<unknown>();
 for (const e of [
+  strikethroughAttr, strikethroughSchema, strikethroughInputRule, strikethroughKeymap, toggleStrikethroughCommand,
   gfmTableSchema, gfmTableHeaderRowSchema, gfmTableRowSchema, gfmTableHeaderSchema, gfmTableCellSchema,
   keepTableAlignPlugin, autoInsertSpanPlugin, gfmTableEditingPlugin,
   insertTableInputRule, gfmTableKeymap,
@@ -277,18 +514,64 @@ for (const e of [
 }
 const gfmNoTable = (gfm as unknown as unknown[]).filter((p) => !gfmTableExclusions.has(p)) as typeof gfm;
 
-// `x` 闭合反引号 → 行内代码原子节点（对标 plugin-math 的 mathInlineInputRule：输入闭合区分符才触发）。
-// 这是修「单个反引号即触发、吞掉 ``` 围栏」的关键：不再用 handleTextInput 拦开头反引号，改成闭合触发。
-// inputRules 机制：textBefore = 块内光标前文本 + 刚输入的反引号；匹配 `(`)([^`]+)(`)$` 后，[start,end]
-// 覆盖文档里已有的「`code」（不含刚输入的闭合反引号，它被消费掉），整段替换为含 code 文本的原子节点。
-const inlineCodeInputRuleAtom = new InputRule(/(?:`)([^`]+)(?:`)$/, (state, match, start, end) => {
-  const type = state.schema.nodes.inline_code;
-  const content = match[1];
-  if (!type || !content) return null;
-  // 在代码块（CodeMirror）里不触发——那里的输入由 CM 处理，不会进到这套 PM 输入规则，这里仅作保险。
-  const $start = state.doc.resolve(start);
-  if (!$start.parent.inlineContent) return null;
-  return state.tr.replaceWith(start, end, type.create(null, state.schema.text(content)));
+// 列表统一采用紧凑形式。Milkdown 7.21.1 会把 spread 字符串化，因此两类列表都替换同名 schema，
+// 从 PM 节点开始固定为 boolean false；listPolicy 再在 mdast 层覆盖列表项和嵌套列表，形成双重约束。
+const micaBulletListSchema = bulletListSchema.extendSchema((prev) => (ctx) => {
+  const base = prev(ctx);
+  return {
+    ...base,
+    parseMarkdown: {
+      ...base.parseMarkdown,
+      runner: (state, node, type) => {
+        state.openNode(type, { spread: false }).next(node.children).closeNode();
+      },
+    },
+    toMarkdown: {
+      ...base.toMarkdown,
+      runner: (state, node) => {
+        state.openNode('list', undefined, { ordered: false, spread: false }).next(node.content).closeNode();
+      },
+    },
+  };
+});
+
+const micaOrderedListSchema = orderedListSchema.extendSchema((prev) => (ctx) => {
+  const base = prev(ctx);
+  return {
+    ...base,
+    parseMarkdown: {
+      ...base.parseMarkdown,
+      runner: (state, node, type) => {
+        state.openNode(type, { spread: false, order: node.start ?? 1 }).next(node.children).closeNode();
+      },
+    },
+    toMarkdown: {
+      ...base.toMarkdown,
+      runner: (state, node) => {
+        state.openNode('list', undefined, {
+          ordered: true,
+          start: node.attrs.order ?? 1,
+          spread: false,
+        }).next(node.content).closeNode();
+      },
+    },
+  };
+});
+
+// CommonMark 的单换行已被 remarkLineBreak 标成 isInline hardbreak，但官方 DOM 用一个空格显示。
+// 改成真正的 <br> 后，同一段内视觉换行、第二行不重复首行缩进，序列化仍由原 schema 写回单个 `\n`。
+const micaHardbreakSchema = hardbreakSchema.extendSchema((prev) => (ctx) => {
+  const base = prev(ctx);
+  return {
+    ...base,
+    parseDOM: [
+      { tag: 'br[data-is-inline="true"]', getAttrs: () => ({ isInline: true }) },
+      ...(base.parseDOM ?? []),
+    ],
+    toDOM: (node) => node.attrs.isInline
+      ? ['br', { 'data-type': 'hardbreak', 'data-is-inline': 'true' }]
+      : base.toDOM!(node),
+  };
 });
 
 // 去掉多行文本的「公共前导缩进」：取所有非空行里最小的前导空白长度，逐行切掉。
@@ -310,6 +593,17 @@ function dedentCommonIndent(text: string): string {
 // clipboard 插件会据此自动建代码块、并把文本**原样**插入——于是源文件里的缩进被一并带进来，整段右移
 // （用户反馈「偏移太严重」）。这里以「直接 view prop」抢在 clipboard 插件之前接管该情形：去掉公共
 // 前导缩进后再建块插入，代码块就贴左对齐。其它粘贴一律 return false，交回 clipboard 插件默认处理。
+function pastePlainTextIntoTableCaret(view: ProseEditorView, event: ClipboardEvent): boolean {
+  const { selection } = view.state;
+  if (!isInTable(view.state) || !(selection instanceof TextSelection) || !selection.empty) return false;
+  const text = event.clipboardData?.getData('text/plain') ?? '';
+  // 单行纯文本在单元格光标处必须是字符插入，不能让 tableEditing 把它解释成整格替换。
+  // 多行和结构化表格仍交给原有 Slice/table paste 管道。
+  if (!text || /[\r\n]/.test(text)) return false;
+  event.preventDefault();
+  view.dispatch(view.state.tr.insertText(text).scrollIntoView());
+  return true;
+}
 function handleCodePaste(view: ProseEditorView, event: ClipboardEvent): boolean {
   const cd = event.clipboardData;
   if (!cd) return false;
@@ -328,9 +622,85 @@ function handleCodePaste(view: ProseEditorView, event: ClipboardEvent): boolean 
   // 后者的挪光标用 `selection.from - 2` 估算块内位置，遇到块在文档边界等情况会落到块外，于是文本被插到
   // 别处、只剩一个空代码块（用户反馈「跑到上方 / 空代码块」的根因）。带内容直接建则插哪儿都在光标处、内容必在块内。
   const codeNode = codeType.create({ language }, dedented ? view.state.schema.text(dedented) : null);
-  view.dispatch(view.state.tr.replaceSelectionWith(codeNode).scrollIntoView());
+  view.dispatch(view.state.tr.replaceSelectionWith(codeNode).setMeta('uiEvent', 'paste').scrollIntoView());
   view.focus();
   return true;
+}
+
+/**
+ * list_item 的首个子节点必须是 paragraph，不能直接用 setBlockType 把它改成 code_block。
+ * 在列表里保留一个空标记段，再把原段内容放进同一列表项内的代码块；顶层调用者仍走原生命令。
+ */
+function replaceCurrentTextblockWithCodeBlock(view: ProseEditorView): boolean {
+  const { state } = view;
+  const { selection } = state;
+  if (!(selection instanceof TextSelection) || selection.$from.parent.type.name !== 'paragraph') {
+    return false;
+  }
+
+  const context = listItemContextAt(selection.$from);
+  if (!context) return false;
+  const paragraph = selection.$from.parent;
+  const paragraphPos = selection.$from.before();
+  const codeType = state.schema.nodes.code_block;
+  const paragraphType = state.schema.nodes.paragraph;
+  if (!codeType || !paragraphType) return false;
+
+  const block = codeType.create(
+    { language: '' },
+    paragraph.textContent ? state.schema.text(paragraph.textContent) : null,
+  );
+  const firstParagraph = context.node.firstChild === paragraph;
+  const replacement = firstParagraph
+    ? Fragment.fromArray([paragraphType.create(), block])
+    : Fragment.from(block);
+  let tr = state.tr.replaceWith(paragraphPos, paragraphPos + paragraph.nodeSize, replacement);
+  const blockPos = firstParagraph ? paragraphPos + 2 : paragraphPos;
+  const sourceOffset = Math.min(selection.$from.parentOffset, block.content.size);
+  tr = tr.setSelection(TextSelection.create(tr.doc, blockPos + 1 + sourceOffset));
+  view.dispatch(tr.scrollIntoView());
+  return true;
+}
+
+interface BoundaryNodeInsertion {
+  tr: Transaction;
+  nodePos: number;
+}
+
+/**
+ * 插入代码、公式、表格、图片或图册等块节点时，空列表项不能被 replaceSelectionWith 直接替换。
+ * list_item 的首段落是 Markdown 标记（含任务项 checked）的结构载体；保留它并把块插在后面，
+ * 圆点/复选框才不会被块“顶掉”。其它位置仍使用 ProseMirror 的标准替换行为。
+ */
+function insertBoundaryNode(state: EditorState, node: ProseNode): BoundaryNodeInsertion {
+  const { selection } = state;
+  if (selection instanceof TextSelection && selection.empty) {
+    const context = listItemContextAt(selection.$from);
+    const paragraph = selection.$from.parent;
+    if (
+      context &&
+      paragraph.type.name === 'paragraph' &&
+      paragraph.content.size === 0 &&
+      context.node.childCount === 1 &&
+      context.node.firstChild === paragraph
+    ) {
+      const nodePos = selection.$from.after();
+      return { tr: state.tr.insert(nodePos, node), nodePos };
+    }
+  }
+
+  const origin = selection.from;
+  const tr = state.tr.replaceSelectionWith(node);
+  let nodePos = -1;
+  tr.doc.descendants((candidate, pos) => {
+    if (candidate === node) {
+      nodePos = pos;
+      return false;
+    }
+    return nodePos < 0;
+  });
+  // 极端 schema 归一化可能重建节点对象；保留原插入点作为安全回退。
+  return { tr, nodePos: nodePos >= 0 ? nodePos : Math.min(origin, tr.doc.content.size) };
 }
 
 // ===== 粘贴图片 → 落盘 → 插入图片节点 =====
@@ -364,49 +734,457 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-// 把若干图片 File 落盘后放进文档（保序：Promise.all 后按原序取 src）。
-async function saveAndPlaceImages(files: File[]) {
-  if (!currentRelPath || !editorInstance) return;
+interface ImagePlacementSession {
+  noteAbsPath: string;
+  editor: Editor;
+  view: ProseEditorView;
+  targetGalleryPos: number | null;
+  indices: number[];
+  doc: ProseNode;
+  selection: ProseEditorView['state']['selection'];
+}
+
+function captureImagePlacementSession(view: ProseEditorView): ImagePlacementSession | null {
+  if (editorLoadPending || !currentRelPath || !editorInstance || proseView !== view || !view.dom.isConnected) {
+    return null;
+  }
+  const { doc, selection } = view.state;
+  const selected = singleSelectedBoundaryBlock(view.state);
+  const targetGalleryPos = selected?.node.type.name === 'imageGroup' ? selected.pos : null;
+  return { noteAbsPath: currentRelPath, editor: editorInstance, view, targetGalleryPos,
+    indices: [...(getGroupSelection(view)?.indices ?? [])], doc, selection };
+}
+
+function isImagePlacementSessionCurrent(session: ImagePlacementSession): boolean {
+  return !sourceMode && !editorLoadPending && currentRelPath === session.noteAbsPath &&
+    editorInstance === session.editor && proseView === session.view && session.view.dom.isConnected &&
+    session.view.state.doc === session.doc && session.view.state.selection.eq(session.selection) &&
+    JSON.stringify(getGroupSelection(session.view)?.indices ?? []) === JSON.stringify(session.indices);
+}
+
+let nativePlacementId = 0;
+let nativePlacement: { id: number; session: ImagePlacementSession } | null = null;
+
+// 宿主开始选文件/处理拖入图片时先固定文档和落点，完成后只提交到这一会话。
+export function captureNativeImagePlacement(options: { targetGalleryPos?: number; x?: number; y?: number }) {
+  if (sourceMode) return null;
+  const view = proseView;
+  if (!view || (sourceMode && options.x != null)) return null;
+  if (options.x != null && options.y != null) selectDropTarget(view, options.x, options.y);
+  else if (options.targetGalleryPos != null) {
+    if (view.state.doc.nodeAt(options.targetGalleryPos)?.type.name !== 'imageGroup') return null;
+    view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, options.targetGalleryPos)).setMeta(imageGroupActiveKey, null));
+  }
+  const session = captureImagePlacementSession(view);
+  if (!session) return null;
+  nativePlacement = { id: ++nativePlacementId, session };
+  return { id: nativePlacement.id, noteAbsPath: session.noteAbsPath };
+}
+
+export function completeNativeImagePlacement(id: number, srcs: string[]): boolean {
+  const pending = nativePlacement;
+  if (!pending || pending.id !== id) return false;
+  nativePlacement = null;
+  if (!isImagePlacementSessionCurrent(pending.session) || !srcs.length) return false;
+  // “插入/拖入”追加；“替换”另走明确的图片菜单上下文，不混用命令意图。
+  placeImageSrcs(srcs, pending.session.targetGalleryPos ?? undefined);
+  return true;
+}
+
+export function pasteImagesFromHost(targetGalleryPos?: number) {
+  const view = proseView;
+  if (!view) return;
+  if (targetGalleryPos != null) {
+    if (view.state.doc.nodeAt(targetGalleryPos)?.type.name !== 'imageGroup') return;
+    view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, targetGalleryPos)).setMeta(imageGroupActiveKey, null));
+  }
+  void pasteEditorClipboard(view, true);
+}
+
+// 把若干图片 File 落盘后放进文档（保序：Promise.all 后按原序取 src）。笔记路径与编辑器实例在
+// 粘贴事件发生时一次性捕获，绝不能在 FileReader/IPC await 之后再读取可变的 currentRelPath。
+async function saveAndPlaceImages(files: File[], view: ProseEditorView) {
+  const session = captureImagePlacementSession(view);
+  if (!session) return;
   try {
-    const srcs = (await Promise.all(files.map(saveImageFile))).filter((s): s is string => !!s);
-    placeImageSrcs(srcs);
+    const srcs = (await Promise.all(files.map((file) => saveImageFile(file, session.noteAbsPath))))
+      .filter((s): s is string => !!s);
+    // 标签已切走时不把旧会话返回的相对 src 插入新文档。文件已经按原笔记落盘，最多留下一个
+    // 可清理的未引用资源，不会再污染另一篇笔记或生成错误路径。
+    if (!isImagePlacementSessionCurrent(session)) return;
+    if (srcs.length !== files.length) throw new Error('图片未全部保存，保留原选区');
+    if (session.targetGalleryPos != null) placeImagesInGallery(view, session.targetGalleryPos, srcs.map(defaultImage), session.indices);
+    else placeImageSrcs(srcs);
   } catch (e) {
-    console.warn('image save/insert failed:', e);
+    reportClipboardIssue(`图片粘贴未完成：${String(e)}`);
   }
 }
 
 // 把一个图片 File 落盘，返回要写进 .md 的 src（失败返回 null）。供单图/多图共用。
-async function saveImageFile(file: File): Promise<string | null> {
-  if (!currentRelPath) return null;
+async function saveImageFile(file: File, noteAbsPath: string): Promise<string | null> {
   const dataBase64 = await fileToBase64(file);
   const ext = extFromImageType(file.type)
     ?? (file.name.match(/\.([a-zA-Z0-9]+)$/)?.[1]?.toLowerCase() ?? 'png');
   const res = await request<{ src?: string }>('image.save', {
-    noteAbsPath: currentRelPath, dataBase64, ext, sourceName: file.name ?? '',
+    noteAbsPath, dataBase64, ext, sourceName: file.name ?? '',
   });
   return res?.src ?? null;
+}
+
+const MICA_IMAGE_CLIPBOARD = 'application/x-mica-image-structure+json';
+
+interface MicaImageClipboardPayload {
+  version: 1;
+  sourceNote: string;
+  kind: 'image' | 'group';
+  rows: number[];
+  frameless: boolean;
+  caption: string;
+  images: ImageAttrs[];
+}
+
+function sameWindowsPath(a: string, b: string): boolean {
+  const normalize = (value: string) => value.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+  return normalize(a) === normalize(b);
+}
+
+function isLocalImageSrc(src: string): boolean {
+  return !!src && !/^(?:https?:|data:)/i.test(src);
+}
+
+function isAbsoluteImagePath(src: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(src) || /^\\\\/.test(src) || src.startsWith('/');
+}
+
+function resolveImageSrcFromNote(src: string, noteAbsPath: string): string {
+  if (!isLocalImageSrc(src) || isAbsoluteImagePath(src)) return src;
+  const noteDir = noteAbsPath.replace(/[\\/][^\\/]*$/, '');
+  return noteDir ? `${noteDir}/${src}` : src;
+}
+
+// 标准 HTML 剪贴板是结构化格式被系统剪贴板历史剥掉时的兜底。把本地图转成
+// 来源笔记下的绝对路径，至少不会在目标笔记目录里误解析成另一条裂图路径。
+function clipboardImageAttrs(attrs: ImageAttrs): ImageAttrs {
+  if (!isLocalImageSrc(attrs.src)) return { ...attrs };
+  const abs = imageAbsPath(attrs.src);
+  return { ...attrs, src: (abs || attrs.src).replace(/\\/g, '/') };
+}
+
+function mapCopiedNode(node: ProseNode): ProseNode {
+  if (node.isText) return node;
+
+  let attrs = node.attrs;
+  let attrsChanged = false;
+  if (node.type.name === 'image') {
+    attrs = clipboardImageAttrs(node.attrs as unknown as ImageAttrs);
+    attrsChanged = attrs.src !== node.attrs.src;
+  } else if (node.type.name === 'imageGroup') {
+    const current = (node.attrs.images as ImageAttrs[]) || [];
+    const images = current.map(clipboardImageAttrs);
+    attrs = { ...node.attrs, images };
+    attrsChanged = images.some((image, index) => image.src !== current[index]?.src);
+  }
+
+  let content = node.content;
+  let contentChanged = false;
+  if (node.childCount > 0) {
+    const children: ProseNode[] = [];
+    node.forEach((child) => {
+      const next = mapCopiedNode(child);
+      children.push(next);
+      if (next !== child) contentChanged = true;
+    });
+    if (contentChanged) content = Fragment.fromArray(children);
+  }
+
+  return attrsChanged || contentChanged ? node.type.create(attrs, content, node.marks) : node;
+}
+
+function absolutizeCopiedSlice(slice: Slice): Slice {
+  const children: ProseNode[] = [];
+  let changed = false;
+  slice.content.forEach((node) => {
+    const next = mapCopiedNode(node);
+    children.push(next);
+    if (next !== node) changed = true;
+  });
+  return changed ? new Slice(Fragment.fromArray(children), slice.openStart, slice.openEnd) : slice;
+}
+
+function imageClipboardPayload(view: ProseEditorView): MicaImageClipboardPayload | null {
+  if (!currentRelPath) return null;
+
+  const groupSelection = getGroupSelection(view);
+  if (groupSelection) {
+    const node = view.state.doc.nodeAt(groupSelection.pos);
+    if (!node || node.type.name !== 'imageGroup') return null;
+    const all = (node.attrs.images as ImageAttrs[]) || [];
+    const images = groupSelection.indices.map((index) => all[index]).filter((a): a is ImageAttrs => !!a);
+    if (images.length === 0) return null;
+    return {
+      version: 1,
+      sourceNote: currentRelPath,
+      kind: images.length === 1 ? 'image' : 'group',
+      rows: images.length === 1 ? [] : [images.length],
+      frameless: Boolean(node.attrs.frameless),
+      caption: '',
+      images: images.map((a) => ({ ...a })),
+    };
+  }
+
+  const selected = singleSelectedBoundaryBlock(view.state);
+  if (!selected) {
+    // 连续选中多张独立图片（可夹结构所需的空段）也属于图片集合；混合正文不降级。
+    const images: ImageAttrs[] = [];
+    let valid = true;
+    view.state.selection.content().content.forEach(node => {
+      if (node.type.name === 'image') images.push({ ...node.attrs } as ImageAttrs);
+      else if (node.type.name === 'imageGroup') images.push(...node.attrs.images);
+      else if (node.type.name !== 'paragraph' || node.content.size) valid = false;
+    });
+    return valid && images.length ? { version: 1, sourceNote: currentRelPath, kind: 'group',
+      images, rows: [images.length], frameless: false, caption: '' } : null;
+  }
+  const selection = { node: selected.node };
+  if (selection.node.type.name === 'image') {
+    return {
+      version: 1,
+      sourceNote: currentRelPath,
+      kind: 'image',
+      rows: [],
+      frameless: false,
+      caption: String(selection.node.attrs.caption ?? ''),
+      images: [{ ...(selection.node.attrs as unknown as ImageAttrs) }],
+    };
+  }
+  if (selection.node.type.name !== 'imageGroup') return null;
+  const images = ((selection.node.attrs.images as ImageAttrs[]) || []).map((a) => ({ ...a }));
+  return {
+    version: 1,
+    sourceNote: currentRelPath,
+    kind: 'group',
+    rows: normalizeRows(images, selection.node.attrs.rows),
+    frameless: Boolean(selection.node.attrs.frameless),
+    caption: String(selection.node.attrs.caption ?? ''),
+    images,
+  };
+}
+
+// 键盘与原生菜单共用系统剪贴板；自定义格式补充结构，HTML 提供历史记录兜底。
+export async function copyImageSelection(view: ProseEditorView, cut: boolean): Promise<boolean> {
+  const payload = imageClipboardPayload(view);
+  if (!payload) return false;
+  const { doc, selection } = view.state;
+  const group = getGroupSelection(view);
+  const copied = view.serializeForClipboard(selection.content());
+  const dom = copied.dom;
+  dom.setAttribute('data-mica-images', JSON.stringify(payload));
+  await writeEditorClipboard(copied.text, dom.outerHTML, JSON.stringify(payload),
+    payload.images.map(a => imageAbsPath(a.src)).filter((p): p is string => !!p));
+  if (cut && view.dom.isConnected && view.state.doc === doc && view.state.selection.eq(selection) &&
+      JSON.stringify(getGroupSelection(view)?.indices ?? []) === JSON.stringify(group?.indices ?? [])) {
+    if (group) deleteGroupImages(view, group.pos, group.indices);
+    else if (!deleteBlockRangeSelection(view)) {
+      const block = singleSelectedBoundaryBlock(view.state);
+      if (block) deleteContextBlock(view, block.pos);
+      else view.dispatch(view.state.tr.deleteSelection().scrollIntoView());
+    }
+    view.focus();
+  }
+  return true;
+}
+
+function parseImageClipboard(event: ClipboardEvent): MicaImageClipboardPayload | null {
+  let raw = event.clipboardData?.getData(MICA_IMAGE_CLIPBOARD) ?? '';
+  if (!raw) {
+    const template = document.createElement('template');
+    template.innerHTML = event.clipboardData?.getData('text/html') ?? '';
+    raw = template.content.querySelector('[data-mica-images]')?.getAttribute('data-mica-images') ?? '';
+  }
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Partial<MicaImageClipboardPayload>;
+    if (value.version !== 1 || (value.kind !== 'image' && value.kind !== 'group') ||
+      typeof value.sourceNote !== 'string' || !Array.isArray(value.images)) return null;
+    const images = value.images.filter((item): item is ImageAttrs => !!item && typeof item.src === 'string')
+      .map((item) => ({ ...item }));
+    if (value.kind === 'image' && images.length === 0) return null;
+    return {
+      version: 1,
+      sourceNote: value.sourceNote,
+      kind: value.kind,
+      rows: value.kind === 'group' ? normalizeRows(images, value.rows) : [],
+      frameless: Boolean(value.frameless),
+      caption: typeof value.caption === 'string' ? value.caption : '',
+      images: value.kind === 'image' ? images.slice(0, 1) : images,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function importClipboardImage(attrs: ImageAttrs, sourceNote: string, targetNote: string): Promise<ImageAttrs> {
+  if (!isLocalImageSrc(attrs.src) || sameWindowsPath(sourceNote, targetNote)) return { ...attrs };
+
+  const sourceAbs = resolveImageSrcFromNote(attrs.src, sourceNote);
+  try {
+    const result = await request<{ src?: string }>('image.save', {
+      noteAbsPath: targetNote, sourcePath: sourceAbs,
+    });
+    const src = result?.src;
+    if (!src) throw new Error('图片资产未保存');
+    return { ...attrs, src };
+  } catch (error) {
+    throw new Error(`无法导入图片 ${sourceAbs}：${String(error)}`);
+  }
+}
+
+// 混合富文本的资产先全部复制，成功后只提交一次插入事务。异步期间的目标不可漂移。
+function handleRichAssetPaste(view: ProseEditorView, event: ClipboardEvent, parsed: Slice): boolean {
+  const data = event.clipboardData;
+  const html = data?.getData('text/html');
+  const documentSlice = data?.getData(DOCUMENT_SLICE_FORMAT);
+  if (!html && !documentSlice) return false;
+  let slice = parsed;
+  let encoded = documentSlice;
+  if (!encoded && html) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    encoded = template.content.querySelector('[data-mica-slice]')?.getAttribute('data-mica-slice') ?? undefined;
+  }
+  if (encoded) {
+    try { slice = Slice.fromJSON(view.state.schema, JSON.parse(encoded)); }
+    catch { /* 来自不同版本的载荷仍用标准 HTML 导入。 */ }
+  }
+  let hasAssets = false;
+  slice.content.descendants(node => {
+    if (node.type.name === 'image' || node.type.name === 'imageGroup') hasAssets = true;
+  });
+  // 纯图片继续使用图册追加/子图替换语义。
+  let onlyImages = true;
+  slice.content.forEach(node => {
+    if (node.type.name !== 'image' && node.type.name !== 'imageGroup') onlyImages = false;
+  });
+  if (!hasAssets || (onlyImages && !documentSlice)) return false;
+  const session = captureImagePlacementSession(view);
+  if (!session) return false;
+  event.preventDefault();
+  const cache = new Map<string, Promise<string>>();
+  async function importAttrs(attrs: ImageAttrs): Promise<ImageAttrs> {
+    let saved = cache.get(attrs.src);
+    if (!saved) {
+      saved = importClipboardImage(attrs, '', session!.noteAbsPath).then(image => image.src);
+      cache.set(attrs.src, saved);
+    }
+    return { ...attrs, src: await saved };
+  }
+  async function mapNode(node: ProseNode): Promise<ProseNode> {
+    if (node.isText) return node;
+    let attrs = node.attrs;
+    if (node.type.name === 'image') attrs = await importAttrs(attrs as ImageAttrs);
+    if (node.type.name === 'imageGroup') attrs = { ...attrs,
+      images: await Promise.all((attrs.images as ImageAttrs[]).map(importAttrs)) };
+    const children: Promise<ProseNode>[] = [];
+    node.forEach(child => children.push(mapNode(child)));
+    return node.type.create(attrs, Fragment.fromArray(await Promise.all(children)), node.marks);
+  }
+  void (async () => {
+    const children: Promise<ProseNode>[] = [];
+    slice.content.forEach(node => children.push(mapNode(node)));
+    const imported = new Slice(Fragment.fromArray(await Promise.all(children)), slice.openStart, slice.openEnd);
+    if (!isImagePlacementSessionCurrent(session)) {
+      reportClipboardIssue('粘贴已取消：目标文档或选区已变化。'); return;
+    }
+    if (!pasteStructuredContentIntoEmptyList(view, imported))
+      view.dispatch(view.state.tr.replaceSelection(imported).setMeta('uiEvent', 'paste').scrollIntoView());
+    view.focus();
+  })().catch(error => reportClipboardIssue(`粘贴未完成，原选区已保留。${String(error)}`));
+  return true;
+}
+
+function handleHtmlImagePaste(view: ProseEditorView, event: ClipboardEvent): boolean {
+  const html = event.clipboardData?.getData('text/html');
+  if (!html || !editorInstance) return false;
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  // 只接管纯图片片段，含正文的混合选区继续走正常富文本粘贴。
+  if (template.content.textContent?.trim() || !template.content.querySelector('img')) return false;
+  let images: ImageAttrs[] = [];
+  editorInstance.action(ctx => {
+    const parsed = ctx.get(parserCtx)(html);
+    parsed?.descendants(node => {
+      if (node.type.name === 'image') images.push({ ...node.attrs } as ImageAttrs);
+      if (node.type.name === 'imageGroup') { images.push(...node.attrs.images); return false; }
+      return true;
+    });
+  });
+  if (!images.length) return false;
+  const data = new DataTransfer();
+  data.setData(MICA_IMAGE_CLIPBOARD, JSON.stringify({ version: 1, sourceNote: '',
+    kind: images.length === 1 ? 'image' : 'group', images, rows: [images.length] }));
+  return handleMicaImagePaste(view, new ClipboardEvent('paste', { clipboardData: data }));
+}
+
+function handleMicaImagePaste(view: ProseEditorView, event: ClipboardEvent): boolean {
+  const payload = parseImageClipboard(event);
+  if (!payload) return false;
+  const session = captureImagePlacementSession(view);
+  if (!session) return false;
+
+  event.preventDefault();
+  void (async () => {
+    const images = await Promise.all(payload.images.map((attrs) =>
+      importClipboardImage(attrs, payload.sourceNote, session.noteAbsPath)));
+    if (!isImagePlacementSessionCurrent(session)) {
+      reportClipboardIssue('图片粘贴已取消：目标文档或选区已变化。'); return;
+    }
+
+    // 粘贴开始时若选中的是现有图册，目标身份优先于剪贴板载荷形态：一张也追加为册内图，
+    // 多张也追加到同一册，绝不能用新单图/新图册替换空图册。
+    if (session.targetGalleryPos != null) {
+      placeImagesInGallery(session.view, session.targetGalleryPos, images, session.indices);
+      return;
+    }
+
+    const type = payload.kind === 'image'
+      ? session.view.state.schema.nodes.image
+      : session.view.state.schema.nodes.imageGroup;
+    if (!type) return;
+    const node = payload.kind === 'image'
+      ? type.create({ ...images[0] })
+      : type.create({
+        images,
+        rows: normalizeRows(images, payload.rows),
+        frameless: payload.frameless,
+        caption: payload.caption,
+      });
+    prepareDedicatedImageListItem(session.view);
+    const inserted = insertBoundaryNode(session.view.state, node);
+    const edge = createBlockEdgeSelection(inserted.tr.doc, inserted.nodePos, 1);
+    session.view.dispatch((edge ? inserted.tr.setSelection(edge) : inserted.tr).scrollIntoView());
+    session.view.focus();
+  })().catch((error) => reportClipboardIssue(`图片粘贴未完成，原选区已保留。${String(error)}`));
+  return true;
 }
 
 // 把若干已落盘的图 src 放进文档：
 //   ① 当前选中的是图片组容器（NodeSelection 落在 imageGroup 上）→ 追加进该组（用户直觉：往组里加图，而非替换整组）；
 //   ② 否则按数量插入——1 张→普通行内图，≥2 张→新建图片组（第四期入口①：多选粘贴自动成组）。
-// 导出供宿主「插入图片」（editor.insertImages）复用：宿主多选文件落盘后回传 srcs，落点规则同上。
-export function placeImageSrcs(srcs: string[]) {
+// 由经过目标会话核对的宿主插入操作复用，不能直接把异步回传落到当前选区。
+export function placeImageSrcs(srcs: string[], targetGalleryPos?: number) {
   if (srcs.length === 0 || !editorInstance) return;
   editorInstance.action((ctx) => {
     const v = ctx.get(editorViewCtx);
+    const add = srcs.map(defaultImage);
+    // 占位按钮/异步粘贴显式携带目标图册时，不依赖完成时仍可能变化的当前选区。
+    if (targetGalleryPos != null) {
+      placeImagesInGallery(v, targetGalleryPos, add);
+      return;
+    }
     const sel = v.state.selection;
     // ① 选中容器 → 追加到组尾（保持容器选中，便于连续追加）。
     if (sel instanceof NodeSelection && sel.node.type.name === 'imageGroup') {
-      const pos = sel.from;
-      const node = sel.node;
-      const cur = (node.attrs.images as ImageAttrs[]) || [];
-      // 追加到末行行尾（维护 rows，否则 Σrows≠图数会被规整成单行、把已有多行布局打散）。
-      const { images, rows } = insertImagesInGroup(cur, node.attrs.rows, cur.length, srcs.map(defaultImage));
-      const tr = v.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, images, rows });
-      tr.setSelection(NodeSelection.create(tr.doc, pos)).scrollIntoView();
-      v.dispatch(tr);
-      v.focus();
+      placeImagesInGallery(v, sel.from, add);
       return;
     }
     // ② 否则按数量插入。
@@ -414,33 +1192,29 @@ export function placeImageSrcs(srcs: string[]) {
       ? buildImageNode(v.state.schema, srcs[0], '')
       : buildImageGroupNode(v.state.schema, srcs);
     if (!node) return;
-    v.dispatch(v.state.tr.replaceSelectionWith(node).scrollIntoView());
+    prepareDedicatedImageListItem(v);
+    const inserted = insertBoundaryNode(v.state, node);
+    const edge = createBlockEdgeSelection(inserted.tr.doc, inserted.nodePos, 1);
+    v.dispatch((edge ? inserted.tr.setSelection(edge) : inserted.tr).scrollIntoView());
     v.focus();
   });
-}
-
-// 宿主外部文件拖入（资源管理器拖图 → EditorHostView 落盘 → editor.dropImages{srcs,x,y}）：先据视口坐标(x,y)把选区
-// 落到目标（命中图册→追加进册、否则光标落到文档落点），再复用 placeImageSrcs 插入。x/y 是相对 WebView 视口的 DIP
-// ≈ CSS 像素（同 host.imageMenu 的坐标约定），posAtCoords/elementFromPoint 直接可用。
-export function placeImageSrcsAt(srcs: string[], x: number, y: number) {
-  if (srcs.length === 0 || !editorInstance) return;
-  const view = proseView;
-  if (view) selectDropTarget(view, x, y);
-  placeImageSrcs(srcs);
 }
 
 // 新建空图册（宿主「新建图册」/ Ctrl+Shift+G → editor.newGallery）：在选区插入一个空 imageGroup（占位态）。
 // 空图册不再被 cleanup 删除（已下线该插件），可后续点占位/粘贴/拖图加图。
 export function insertEmptyGallery() {
+  if (sourceMode) return;
   if (!editorInstance) return;
   editorInstance.action((ctx) => {
     const v = ctx.get(editorViewCtx);
     const type = v.state.schema.nodes.imageGroup;
     if (!type) return;
     const grp = type.create({ rows: [], images: [], frameless: false });
-    const tr = v.state.tr.replaceSelectionWith(grp);
-    // 选中刚插入的空图册（占位可见被选中态）：插入点在 selection.from 处。
-    tr.setSelection(NodeSelection.create(tr.doc, v.state.selection.from)).scrollIntoView();
+    prepareDedicatedImageListItem(v);
+    const inserted = insertBoundaryNode(v.state, grp);
+    const tr = inserted.tr;
+    // 选中刚插入的空图册，让占位按钮立即可见。
+    tr.setSelection(NodeSelection.create(tr.doc, inserted.nodePos)).scrollIntoView();
     v.dispatch(tr);
     v.focus();
   });
@@ -451,44 +1225,37 @@ export function insertEmptyGallery() {
 // 选 ≥2 张 → 仅含这些图的新容器（粘贴=新建组）。无组内选中（独立图/文本）则原样返回交回默认。
 function transformGroupCopied(slice: Slice, view: ProseEditorView): Slice {
   const sel = getGroupSelection(view);
-  if (!sel) return slice;
+  if (!sel) return absolutizeCopiedSlice(slice);
   const node = view.state.doc.nodeAt(sel.pos);
-  if (!node || node.type.name !== 'imageGroup') return slice;
+  if (!node || node.type.name !== 'imageGroup') return absolutizeCopiedSlice(slice);
   const imgs = (node.attrs.images as ImageAttrs[]) || [];
   const picked = sel.indices.map((i) => imgs[i]).filter((a): a is ImageAttrs => !!a);
-  if (picked.length === 0) return slice;
+  if (picked.length === 0) return absolutizeCopiedSlice(slice);
   const schema = view.state.schema;
   if (picked.length === 1) {
     const img = schema.nodes.image?.create({ ...picked[0] }); // 带完整属性（裁剪/翻转/边框圆角一并复制）
-    return img ? new Slice(Fragment.from(img), 0, 0) : slice;
+    return absolutizeCopiedSlice(img ? new Slice(Fragment.from(img), 0, 0) : slice);
   }
   const grp = schema.nodes.imageGroup?.create({
     rows: [picked.length], frameless: node.attrs.frameless, images: picked.map((a) => ({ ...a })), // 复制出的新册默认单行
   });
-  return grp ? new Slice(Fragment.from(grp), 0, 0) : slice;
+  return absolutizeCopiedSlice(grp ? new Slice(Fragment.from(grp), 0, 0) : slice);
 }
 
-// 剪切组内图：PM 原生 cut = 复制（transformCopied 已正确给单图/多图）+ deleteSelection（删整个容器）。删整册与
-// 「复制只取选中的几张」不一致（用户反馈：剪一张却把整册剪掉）。这里接管 cut：剪贴板照常写（复用 serializeForClipboard
-// → 经 transformGroupCopied 得单图/多图），但只删当前激活的那几张（删光由 cleanup 收尾），与复制语义一致。
-// 无组内选中（独立图 / 文本 / 整册整体选中）→ 返回 false 交回 PM 默认 cut。
-function handleGroupCut(view: ProseEditorView, event: ClipboardEvent): boolean {
-  const sel = getGroupSelection(view);
-  if (!sel) return false;
-  const data = event.clipboardData;
-  if (!data) return false; // 无 clipboardData（极少）→ 交回默认，至少不丢内容
-  const { dom, text } = view.serializeForClipboard(view.state.selection.content());
-  event.preventDefault();
-  data.clearData();
-  data.setData('text/html', dom.innerHTML);
-  data.setData('text/plain', text);
-  deleteGroupImages(view, sel.pos, sel.indices); // 只删选中的图（与复制一致），不删整册
-  return true;
+function copyWholeDocument(view: ProseEditorView): Promise<unknown> {
+  const { body } = captureDocumentSession();
+  let hasImages = false;
+  view.state.doc.descendants(node => {
+    if (node.type.name === 'image' || node.type.name === 'imageGroup') hasImages = true;
+    return !hasImages;
+  });
+  const slice = hasImages ? absolutizeCopiedSlice(view.state.selection.content()) : null;
+  return writeDocumentClipboard(body, slice ? JSON.stringify(slice.toJSON()) : undefined);
 }
 
 // 粘贴里有图片文件 → 接管（落盘+放置），返回 true 阻止默认粘贴。getAsFile 必须在事件内同步取。
 // 放置规则见 placeImageSrcs：选中容器→追加进组；否则单张→普通图、多张→自动成组。
-function handleImagePaste(_view: ProseEditorView, event: ClipboardEvent): boolean {
+function handleImagePaste(view: ProseEditorView, event: ClipboardEvent): boolean {
   const items = event.clipboardData?.items;
   if (!items) return false;
   const files: File[] = [];
@@ -499,12 +1266,12 @@ function handleImagePaste(_view: ProseEditorView, event: ClipboardEvent): boolea
     }
   }
   if (files.length === 0) return false;
-  void saveAndPlaceImages(files);
+  void saveAndPlaceImages(files, view);
   return true;
 }
 // ===== 原生拖放（直接挂 wysiwygEl 的 DOM 事件，见 createEditor 接线处注释）=====
-// dragstart：禁掉编辑器内一切原生 HTML5 drag（图片/图册/文本统一走自绘指针拖拽 imageDrag）。根治原生 drag 劫持指针
-// 导致的「松手不落 / ⊘ / 图册变灰（原生选区 ::selection 灰底）」。
+// dragstart：禁掉编辑器内原生 HTML5 drag，避免浏览器把图片或图册内容转成原生选区。
+// 当前只保留图册内部的自绘重排；单图与图册之间、图片与正文之间不提供拖动。
 function onEditorDragStart(e: DragEvent) {
   e.preventDefault();
 }
@@ -517,7 +1284,7 @@ function onEditorDragOver(e: DragEvent) {
   e.dataTransfer.dropEffect = 'copy';
 }
 // 把选区落到落点（命中某图册→选中它，使 placeImageSrcs 追加进册；否则光标落到文档落点）。供 web 原生 drop 与
-// 宿主外部文件拖入（placeImageSrcsAt）共用。
+// 宿主捕获图片落点时也复用此命中逻辑。
 function selectDropTarget(view: ProseEditorView, x: number, y: number) {
   const gdom = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest('.mica-image-group') as HTMLElement | null;
   const gpos = gdom ? galleryRegistry.get(gdom)?.() : undefined;
@@ -534,7 +1301,7 @@ function selectDropTarget(view: ProseEditorView, x: number, y: number) {
 // drop：取图片文件，落盘 + 插入。落到某图册上 → 选中它（placeImageSrcs 见 NodeSelection(imageGroup) 会**追加进册**）；
 // 否则把光标落到落点 → placeImageSrcs 在此插入，单图经独占逻辑自动独占一行。
 // 外部文件拖入有两条可能路径，互斥（OLE 单一落点）：① WebView2 把外部拖放转发进 DOM → 走这里；② WebView2 不转发、
-// 拖放落到宿主 XAML（EditorHostView 的 RootGrid）→ 走宿主 editor.dropImages → placeImageSrcsAt。两条都接上，谁收到谁处理。
+// 拖放落到宿主 XAML（EditorHostView 的 RootGrid）→ 走宿主捕获/完成图片落点会话。两条都接上，谁收到谁处理。
 function onEditorDrop(e: DragEvent) {
   const dt = e.dataTransfer;
   if (!dt || !dt.files || dt.files.length === 0) return;
@@ -544,7 +1311,7 @@ function onEditorDrop(e: DragEvent) {
   const view = proseView;
   if (!view) return;
   selectDropTarget(view, e.clientX, e.clientY);
-  void saveAndPlaceImages(files);
+  void saveAndPlaceImages(files, view);
 }
 
 // 外部文件拖入的放置区：挂 document（覆盖全视口 → 任何位置都 preventDefault，去掉 ⊘）。只挂一次——document 跨编辑器
@@ -570,19 +1337,99 @@ function wireModKeyCursor() {
   window.addEventListener('blur', () => sync(false)); // 切走窗口时清掉，避免卡在手型
 }
 
-export async function createEditor(root: HTMLElement, initialMarkdown: string, relPath: string) {
-  // 兜底剥除哨兵字符：历史上若某次源码↔渲染切换把哨兵焊进了行内原子（<sub>2</sub> 等）并存进了 .md，
-  // 它只在「下次切源码」时才被 scanSentinels 清掉、普通打开文件不清 → 渲染成「空」方框（用户 #2）。
-  // 故每次打开文件都先剥一遍，保证任何遗留哨兵自愈。正文几乎不会真出现 U+E000，安全。
-  if (initialMarkdown.includes(CURSOR_SENTINEL)) initialMarkdown = initialMarkdown.split(CURSOR_SENTINEL).join('');
+function warmCurrentSourceBlocks(): void {
+  if (sourceMode || !editorInstance || !proseView) return;
+  editorInstance.action(ctx => warmSourceBlocks(proseView!.state.doc, ctx.get(serializerCtx)));
+}
+
+export async function createEditor(root: HTMLElement, initialMarkdown: string, relPath: string,
+  initialViewportPos: number | null = null) {
+  pendingSourceEdit = null;
+
+  initialMarkdown = normalizeDetailsMarkdownForParsing(initialMarkdown);
+  document.body.classList.toggle('mica-long-document', initialMarkdown.length >= 100_000);
+  outlineDoc = null;
+  outlineHeadings = [];
+  outlineSourceMap = null;
+  outlineFollowCaret = false;
   currentRelPath = relPath;
   setImageBaseDir(relPath); // 图片显示 URL 的基准目录（relPath = 笔记绝对路径）
   lastSelection = null;
   editorFocused = false;
+  sourceModeBookmark = null;
+  sourceViewportSession = null;
+  sourceTextAnchor = null;
+  cancelViewportRestore();
+  editorScrollPolicy.reset();
   rootEl = root;
+
+  // 标签切换复用同一个 Milkdown/ProseMirror 实例，只替换不可变文档状态。这样插件、事件路由、
+  // 主编辑器 DOM 外壳和源码 CodeMirror 都不会先销毁成空白再重建；历史随新 EditorState 清空。
+  if (editorInstance && proseView && wysiwygEl && sourceEl && wysiwygEl.isConnected && sourceEl.isConnected) {
+    const cached = relPath ? parsedDocumentCache.get(relPath) : undefined;
+
+    const cacheHit = cached?.body === initialMarkdown;
+    const parsed = cacheHit
+      ? cached!.doc
+      : editorInstance.action((ctx) => ctx.get(parserCtx)(initialMarkdown)) as ProseNode;
+
+    // 缓存命中的不可变节点若已有同几何高度，可在 updateState 前建立离屏占位。
+    // 未量高的新文档仍走真实 DOM，不能靠猜测块高破坏滚动位置。
+    prepareWindowedState(parsed, cacheHit && !sourceMode ? initialViewportPos : null, proseView.dom);
+    prepareInlineViewport(parsed, sourceMode ? null : initialViewportPos);
+    let nextState: ProseEditorState;
+
+    try {
+      nextState = ProseEditorState.create({
+        schema: proseView.state.schema,
+        doc: parsed,
+        plugins: proseView.state.plugins,
+      });
+    } finally { clearWindowedStateHint(); clearInlineViewportHint();  }
+
+    proseView.updateState(nextState);
+
+    window.dispatchEvent(new Event('mica:block-window-reset'));
+
+    tableToolbar?.onDocChanged();
+    // 源码视图隐藏时仍同步整篇 CM 文档，会让切回长文档在 PM 更新之外再付一次
+    // 30 万字符的 diff/虚拟行重建。只在当前确实显示源码时保留并同步它。
+    if (sourceView && !sourceMode) {
+      sourceView.destroy();
+      sourceView = null;
+    }
+    if (sourceView) {
+      setSourceDoc(sourceView, initialMarkdown);
+      resetSourceHistory(sourceView);
+    }
+    sourcePresentationBody = initialMarkdown;
+    if (sourceMode) {
+      wysiwygEl.style.display = 'none';
+      sourceEl.style.display = 'block';
+      sourceView?.requestMeasure();
+    } else {
+      sourceEl.style.display = 'none';
+      wysiwygEl.style.display = '';
+    }
+    setupDocumentTools({
+      view: () => proseView,
+      source: () => sourceMode ? sourceView : null,
+      document: () => currentRelPath ?? '',
+    });
+    const fix = enforceHeaderCoverage(proseView.state);
+    if (fix) proseView.dispatch(fix);
+    cacheParsedDocument(relPath, initialMarkdown, proseView.state.doc);
+    computeAndSendStats(initialMarkdown);
+    warmCurrentSourceBlocks();
+    requestAnimationFrame(() => window.dispatchEvent(new Event('mica:inline-source-viewport')));
+    return editorInstance;
+  }
 
   // Tear down any previous editor (switching files reuses #editor).
   if (editorInstance) {
+    // 走到这里表示原编辑器外壳已经失效，随后会创建新的 Schema。旧 ProseNode 不能跨
+    // Schema 复用，否则节点类型身份不一致；正常标签切换不会进入此分支，缓存仍然有效。
+    parsedDocumentCache.clear();
     try { await editorInstance.destroy(); } catch { /* ignore */ }
     editorInstance = null;
     proseView = null;
@@ -606,11 +1453,12 @@ export async function createEditor(root: HTMLElement, initialMarkdown: string, r
 
   // IME composition tracking (see computeAndSendStats). WYSIWYG 的监听挂在每文件新建的
   // wysiwygEl 上（不叠加）；源码模式的监听在 createSourceView 内挂到 CM 的 contentDOM。
-  wysiwygEl.addEventListener('compositionstart', onCompositionStart);
-  wysiwygEl.addEventListener('compositionend', onCompositionEnd);
+  wysiwygEl.addEventListener('compositionstart', onCompositionStart, true);
+  wysiwygEl.addEventListener('compositionend', onCompositionEnd, true);
+  wysiwygEl.addEventListener('focusout', () => { void settleDocumentInput(); });
   // 点击正文最后一块「下方」的空白区 → 自动到文末（末块不是空段落就补一个空段落），对标 Typora。
   wysiwygEl.addEventListener('mousedown', onClickBelowContent);
-  // dragstart 一律 preventDefault → 禁掉编辑器内一切原生 HTML5 drag（图片/图册/文本），改走自绘指针拖拽（imageDrag）。
+  // dragstart 一律 preventDefault；图册内部重排由 imageDrag 接管，其余编辑器内拖动暂不开放。
   // 这是根治「松手不落、⊘ 禁止图标、图册变灰」的关键：原生 drag 会劫持指针让 mouseup 不触发。挂 wysiwygEl（每文件新建、不叠加）。
   wysiwygEl.addEventListener('dragstart', onEditorDragStart);
   // 外部文件拖入的放置区挂 document（见 wireDocumentExternalDrop）：全视口覆盖，避免只在编辑器小块上才不显示 ⊘。
@@ -621,10 +1469,17 @@ export async function createEditor(root: HTMLElement, initialMarkdown: string, r
   setupImageContextMenu(wysiwygEl, () => proseView);
   // 表格右键菜单：右键点在表格单元格内时弹出（增删行列/对齐/删表）。getView 取实时 PM view。
   setupTableContextMenu(wysiwygEl, () => proseView);
+  // 普通文本右键菜单最后注册；组件选择器会排除表格、图片和内嵌编辑器，避免与专用菜单竞争。
+  setImageClipboardHandlers({ copy: copyImageSelection, paste: pasteEditorClipboard });
+  const clipboardDocument = { copyAll: copyWholeDocument, path: () => currentRelPath ?? '' };
+  setupTextContextMenu(wysiwygEl, () => proseView, (command) => executeCommand(command, true), clipboardDocument);
+  setupTextContextMenu(sourceEl, () => proseView, (command) => executeCommand(command, true), clipboardDocument);
   // 表格 reorder 管理器：维护非缩放浮层 + 行/列拖动重排把手（开关在右键菜单「排序」）。
   tableToolbar = setupTableToolbar(wysiwygEl, () => proseView);
 
-  await buildMilkdown(initialMarkdown);
+   await buildMilkdown(initialMarkdown);
+
+  cacheParsedDocument(relPath, initialMarkdown, proseView?.state.doc ?? null);
 
   // Preserve the source/WYSIWYG preference across file switches.
   if (sourceMode) {
@@ -633,32 +1488,53 @@ export async function createEditor(root: HTMLElement, initialMarkdown: string, r
   }
 
   computeAndSendStats(initialMarkdown);
+  warmCurrentSourceBlocks();
   return editorInstance;
+
 }
 
-// Word/character counts for the status bar. Counted on the raw markdown — good
-// enough; words split on whitespace, chars exclude whitespace so CJK text (which
-// has no spaces) still gets a meaningful number.
-//
-// IME-aware, matching Typora: while composing pinyin/IME input, ProseMirror fires
-// intermediate transactions (the latin spelling appears, then collapses into the
-// CJK char), which made the count jump up and back down. Instead of recounting the
-// in-progress spelling, we freeze on the last committed count and show "+1 char"
-// (one character is being composed); the real count is recomputed only once the
-// character actually commits.
+// 字符、词与选区统计统一由 documentTools 的正文投影负责；IME 未提交时保留上次结果。
 let composing = false;
-let committedWords = 0;
-let committedChars = 0;
+let compositionOwner: HTMLElement | null = null;
+let compositionEpoch = 0;
+window.addEventListener('blur', () => { void settleDocumentInput(); });
 
 function computeAndSendStats(md: string) {
   if (composing) return; // ignore intermediate composition transactions
-  const text = md ?? '';
-  const words = (text.match(/\S+/g) ?? []).length;
-  const chars = text.replace(/\s/g, '').length;
-  committedWords = words;
-  committedChars = chars;
-  notifyStats(words, chars);
-  computeAndSendOutline(text);
+  refreshDocumentTools();
+  computeAndSendOutline(md ?? '');
+}
+
+// 渲染模式的每个输入事务只更新 PM 与屏幕。Markdown 序列化、源码镜像、统计、大纲和保存
+// 在用户短暂停顿后合并执行；切标签/保存等显式入口仍通过 captureDocumentSession 同步取得最新版。
+// 长文档若逐键全文序列化，即使 DOM 更新很快也会让 IME 候选框和下一次按键排队。
+function scheduleRenderDerivations(): void {
+  if (renderDerivationTimer) clearTimeout(renderDerivationTimer);
+  const run = () => {
+    renderDerivationTimer = null;
+    if (sourceMode || editorLoadPending || !proseView || !editorInstance) return;
+    if (composing) {
+      renderDerivationTimer = setTimeout(run, 80);
+      return;
+    }
+    if (deletingWithHeldKey) {
+      // 连按退格时，即使两次 PM 事务碰巧间隔超过 2.5 秒，也不能让全文序列化
+      // 插到仍在进行的键盘手势中。松键后重新计算安静窗口。
+      renderDerivationTimer = setTimeout(run, 250);
+      return;
+    }
+
+      // 与显式保存共用原文保真规则，失焦/组合结束不能把未修改文件序列化成另一份内容。
+      const markdown = captureDocumentSession().body;
+      (computeAndSendStats(markdown));
+      if (sourceView) (setSourceDoc(sourceView!, markdown));
+      scheduleMarkdownSave(markdown);
+
+  };
+  // 长文档全文序列化当前仍约 150ms。它必须彻底离开连续输入窗口，而不是每个中文词组
+  // 之间 400ms 的自然停顿都跑一次；显式保存、切标签和模式切换仍会同步抓取最新版。
+  const delay = (proseView?.state.doc.content.size ?? 0) >= 100_000 ? 2500 : 400;
+  renderDerivationTimer = setTimeout(run, delay);
 }
 
 // 去掉标题文本里的内联 markdown 标记，让大纲显示「效果后」的纯文本而非字面量
@@ -676,38 +1552,307 @@ function stripInlineMarkdown(s: string): string {
     .trim();
 }
 
-// Extract ATX headings from the raw markdown (works for both WYSIWYG and source
-// mode) and push them to the host outline panel. Fenced code blocks are skipped so
-// commented-out "# foo" inside ``` doesn't show up as a heading.
-function computeAndSendOutline(md: string) {
-  const items: { level: number; text: string }[] = [];
-  let inFence = false;
-  let fence = '';
-  for (const rawLine of (md ?? '').split('\n')) {
-    const line = rawLine;
-    const fenceMatch = line.match(/^\s*(```|~~~)/);
-    if (fenceMatch) {
-      if (!inFence) { inFence = true; fence = fenceMatch[1]; }
-      else if (line.trimStart().startsWith(fence)) { inFence = false; }
-      continue;
+// 每次文档变化只重建位置数据；滚动时不重新解析或序列化文档。
+let outlineHeadings: HeadingTarget[] = [];
+let outlineDoc: ProseNode | null = null;
+let outlineSourceMap: ReturnType<typeof headingSourceMap> | null = null;
+let activeOutlineIndex = -2;
+let outlineFrame = 0;
+let outlineRefreshTimer = 0;
+let outlineJumpIndex: number | null = null;
+let outlinePinnedIndex: number | null = null;
+let outlinePinnedScrollTop: number | null = null;
+let outlineJumpRevision = 0;
+let outlineFollowCaret = false;
+let outlineScrollTop = pageScroller().scrollTop;
+let outlineViewportTransitions = 0;
+let outlineResumeWithoutFollow = false;
+let finishModeOutlineTransition: (() => void) | null = null;
+
+// 缩放、窗口拖拽及模式切换的中间几何不是阅读意图。过渡完成后只更新高亮，
+// 不让这些临时章节驱动 WinUI 大纲列表滚动；真正的用户滚动继续正常跟随。
+export function beginOutlineViewportTransition(): () => void {
+  if (outlineViewportTransitions === 0 && activeOutlineIndex >= -1)
+    notifyActiveHeading(activeOutlineIndex, false);
+  outlineViewportTransitions++;
+  let finished = false;
+  return () => {
+    if (finished) return;
+    finished = true;
+    outlineViewportTransitions--;
+    if (outlineViewportTransitions === 0) {
+      outlineResumeWithoutFollow = true;
+      scheduleOutlineTracking();
     }
-    if (inFence) continue;
-    const m = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
-    if (m) {
-      items.push({ level: m[1].length, text: stripInlineMarkdown(m[2].trim()) });
-    }
-  }
-  notifyOutline(items);
+  };
 }
 
-// Scroll the Nth heading (document order) into view; driven by the host outline
-// panel clicking an entry. Works in WYSIWYG mode (DOM headings); in source mode
-// there is no rendered heading element, so this is a no-op.
+function beginModeOutlineTransition(): () => void {
+  finishModeOutlineTransition?.();
+  const finish = beginOutlineViewportTransition();
+  const release = () => {
+    if (finishModeOutlineTransition === release) finishModeOutlineTransition = null;
+    finish();
+  };
+  finishModeOutlineTransition = release;
+  return release;
+}
+
+function releaseOutlinePin() {
+  if (outlinePinnedIndex == null) return;
+  outlineJumpRevision++;
+  cancelViewportRestore();
+  outlineJumpIndex = null;
+  editorScrollPolicy.setSuspended(false);
+  outlinePinnedIndex = null;
+  outlinePinnedScrollTop = null;
+  scheduleOutlineTracking();
+}
+window.addEventListener('wheel', event => { if (!event.ctrlKey && !event.metaKey) releaseOutlinePin(); }, { passive: true });
+window.addEventListener('touchstart', releaseOutlinePin, { passive: true });
+window.addEventListener('pointerdown', releaseOutlinePin, { passive: true });
+window.addEventListener('keydown', event => {
+  if (['PageDown', 'PageUp', 'ArrowDown', 'ArrowUp', 'Home', 'End', ' '].includes(event.key)) releaseOutlinePin();
+}, true);
+
+function computeAndSendOutline(_md: string) {
+  const doc = proseView?.state.doc;
+  if (!doc) return;
+  if (outlineDoc === doc) return;
+  const previous = outlineHeadings;
+  const next = collectHeadings(doc);
+  const changed = outlineDoc == null || next.length !== previous.length || next.some((heading, index) =>
+    heading.level !== previous[index].level || heading.text !== previous[index].text);
+  if (changed) {
+    if (outlineJumpIndex != null) cancelViewportRestore();
+    outlinePinnedIndex = null;
+    outlinePinnedScrollTop = null;
+  }
+  outlineDoc = doc;
+  outlineSourceMap = null;
+  outlineHeadings = next;
+  if (changed) {
+    notify('editor.outline', { document: currentRelPath, items: outlineHeadings.map(h => ({ level: h.level, text: stripInlineMarkdown(h.text) })) });
+    activeOutlineIndex = -2;
+  }
+  scheduleOutlineTracking();
+}
+
+// 标题变化须及时更新侧栏，但不能为普通正文的每一键同步遍历整篇 PM 树。
+// 每 80ms 至多扫描一次；保存/统计所需的全文 Markdown 仍走独立的安静窗口。
+function scheduleOutlineRefresh() {
+  if (outlineRefreshTimer) return;
+  outlineRefreshTimer = window.setTimeout(() => {
+    outlineRefreshTimer = 0;
+    if (!sourceMode && !editorLoadPending && !composing) computeAndSendOutline('');
+  }, 80);
+}
+
+function sourceOutlineMap() {
+  if (!outlineSourceMap && proseView && editorInstance) {
+    outlineSourceMap = editorInstance.action(ctx => headingSourceMap(proseView!, outlineHeadings, ctx.get(serializerCtx)));
+  }
+  return outlineSourceMap;
+}
+
+function setActiveOutline(index: number, follow = true) {
+  if (activeOutlineIndex === index) return;
+  activeOutlineIndex = index;
+  notifyActiveHeading(index, follow);
+}
+
+function headingIndexAtPosition(pos: number): number {
+  let low = 0, high = outlineHeadings.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (outlineHeadings[middle].pos <= pos) low = middle + 1;
+    else high = middle;
+  }
+  return low - 1;
+}
+
+function editingHeadingIndex(): number {
+  if (sourceMode && sourceView?.hasFocus && isSourceOutlineReady()) {
+    const line = sourceView.state.doc.lineAt(sourceView.state.selection.main.head);
+    const index = sourceHeadingIndexAt(line.to);
+    const heading = sourceHeadingOffset(index);
+    if (heading != null && heading >= line.from && heading <= line.to) {
+      const rect = sourceRectAtOffset(sourceView, heading);
+      if (rect && rect.top >= 0 && rect.top < window.innerHeight) return index;
+    }
+    return -1;
+  }
+  if (!sourceMode && editorFocused && proseView?.state.selection.empty) {
+    const $head = proseView.state.selection.$from;
+    if ($head.parent.type.name === 'heading') {
+      const index = headingIndexAtPosition($head.before());
+      if (outlineHeadings[index]?.pos === $head.before()) {
+        const rect = headingElement(proseView, outlineHeadings[index])?.getBoundingClientRect();
+        if (rect && rect.top >= 0 && rect.top < window.innerHeight) return index;
+      }
+    }
+  }
+  return -1;
+}
+
+// 大纲与阅读位置共用 PM/CM 文档坐标。缓存标题 DOM 后按其屏幕 top 二分，
+// 在长文档占位或源码检查点改变 DOM 时会把旧坐标当成新标题，甚至选到远处章节。
+function outlineIndexAtReadingLine(): number {
+  const readingLine = Math.max(32, window.innerHeight * 0.3);
+  if (sourceMode && sourceView) {
+    if (!isSourceOutlineReady()) return activeOutlineIndex;
+    const rect = sourceView.contentDOM.getBoundingClientRect();
+    const offset = sourceView.posAtCoords({
+      x: Math.max(rect.left + 8, Math.min(rect.right - 2, window.innerWidth / 2)),
+      y: readingLine,
+    }, false);
+    return offset == null ? -1 : sourceHeadingIndexAt(offset);
+  }
+  if (!proseView || !outlineHeadings.length) return -1;
+  const rect = proseView.dom.getBoundingClientRect();
+  const hit = proseView.posAtCoords({
+    left: Math.max(rect.left + 2, Math.min(rect.right - 2, window.innerWidth / 2)),
+    top: Math.max(rect.top + 1, Math.min(rect.bottom - 1, readingLine)),
+  });
+  if (!hit) return -1;
+  return headingIndexAtPosition(hit.pos);
+}
+
+function scheduleOutlineTracking() {
+  if (outlineFrame) return;
+  outlineFrame = requestAnimationFrame(() => {
+    outlineFrame = 0;
+    if (!proseView || editorLoadPending || outlineViewportTransitions > 0) return;
+    const follow = !outlineResumeWithoutFollow;
+    outlineResumeWithoutFollow = false;
+    if (outlineJumpIndex != null) { setActiveOutline(outlineJumpIndex, follow); return; }
+    if (sourceMode && !isSourceOutlineReady()) return;
+    const editing = outlineFollowCaret ? editingHeadingIndex() : -1;
+    if (editing >= 0) {
+      outlinePinnedIndex = null;
+      outlinePinnedScrollTop = null;
+      setActiveOutline(editing, follow);
+      return;
+    }
+    if (outlinePinnedIndex != null) { setActiveOutline(outlinePinnedIndex, follow); return; }
+    setActiveOutline(outlineIndexAtReadingLine(), follow);
+  });
+}
+window.addEventListener('scroll', () => {
+  const top = pageScroller().scrollTop;
+  if (Math.abs(top - outlineScrollTop) > 1) outlineFollowCaret = false;
+  outlineScrollTop = top;
+  // 原生滚动条拖拽不一定把 pointerdown 交给网页。跳转后只要阅读位置真的变化，
+  // 就释放点击标题的临时高亮，让大纲继续跟随当前章节。
+  if (outlineViewportTransitions === 0 && outlinePinnedIndex != null &&
+      outlineJumpIndex == null && outlinePinnedScrollTop != null &&
+      Math.abs(pageScroller().scrollTop - outlinePinnedScrollTop) > 2) releaseOutlinePin();
+  scheduleOutlineTracking();
+}, { passive: true });
+window.addEventListener('resize', scheduleOutlineTracking, { passive: true });
+window.addEventListener('mica:source-outline-ready', () => {
+  // 宿主刚替换源码标题列表；即使章节序号未变，也要为新列表重发一次选中项。
+  activeOutlineIndex = -2;
+  scheduleOutlineTracking();
+});
+
+// 主动定位以当前阅读视口为准，不依赖可能仍在等待 rAF 的宿主高亮序号。
+export function currentOutlineHeading(): number {
+  if (!proseView || editorLoadPending || (sourceMode && isSourceOutlineReady() ? sourceHeadingCount() === 0 : outlineHeadings.length === 0)) return -1;
+  const editing = outlineFollowCaret ? editingHeadingIndex() : -1;
+  if (editing >= 0) return editing;
+  return outlineIndexAtReadingLine();
+}
+
 export function scrollToHeading(index: number) {
-  if (sourceMode) return;
-  const headings = document.querySelectorAll('.ProseMirror :is(h1,h2,h3,h4,h5,h6)');
-  const el = headings[index] as HTMLElement | undefined;
-  el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (!sourceMode) commitPendingSource();
+  const view = proseView;
+  const heading = outlineHeadings[index];
+  if (!view || (!sourceMode && !heading) || editorLoadPending) return;
+  const revision = ++outlineJumpRevision;
+  cancelViewportRestore();
+  let rect: () => DOMRect | null;
+  let flash: () => void;
+  let releaseTarget = () => {};
+  if (sourceMode && sourceView) {
+    const source = sourceView;
+    const offset = sourceHeadingOffset(index);
+    if (offset == null) return;
+    markSourceViewportDirty();
+    if (sourceViewportSession) sourceViewportSession.lastEditOffset = null;
+    rect = () => sourceRectAtOffset(source, offset);
+    flash = () => {
+      if (!sourceMode || sourceView !== source || !source.dom.isConnected) return;
+      source.requestMeasure();
+      const dom = source.domAtPos(offset).node;
+      const el = (dom instanceof HTMLElement ? dom : dom.parentElement)?.closest('.cm-line');
+      if (el instanceof HTMLElement) flashHeading(el);
+    };
+  } else {
+    // 展开标题所在的语义折叠块；只打开祖先，不改变编辑选区。
+    const resolved = view.state.doc.resolve(heading.pos);
+    let tr = view.state.tr;
+    for (let depth = 1; depth <= resolved.depth; depth++) {
+      const node = resolved.node(depth);
+      if (node.type.name === 'mica_details' && !node.attrs.open)
+        tr = tr.setNodeMarkup(resolved.before(depth), undefined, { ...node.attrs, open: true });
+    }
+    if (tr.docChanged) view.dispatch(tr);
+    releaseTarget = pinWindowedPosition(view, heading.pos);
+    const el = headingElement(view, heading);
+    if (!el) { releaseTarget(); return; }
+    rect = () => el.isConnected && el.getClientRects().length ? el.getBoundingClientRect() : null;
+    flash = () => { if (el.isConnected) flashHeading(el); };
+  }
+  editorScrollPolicy.setSuspended(true);
+  outlineJumpIndex = index;
+  outlinePinnedIndex = index;
+  outlinePinnedScrollTop = null;
+  setActiveOutline(index);
+  // 宿主可能在跳转稳定前就切换全屏。提前持久化目标语义位置，避免 resize 读取
+  // 上一章节的旧视口记录，把尚未完成的跳转覆盖掉。
+  const requestedReading: ReadingPosition = sourceMode && sourceView
+    ? { mode: 'source', pos: sourceHeadingOffset(index) ?? 0, size: sourceView.state.doc.length, top: 24 }
+    : { mode: 'prose', pos: heading.pos, size: view.state.doc.content.size, top: 24 };
+  window.dispatchEvent(new CustomEvent<ReadingPosition>('mica:reading-position-requested', { detail: requestedReading }));
+  if (sourceMode && sourceView) {
+    // CM 自己负责远处软换行的测量和视口滚动。外部用估算行高先写 scrollTop，
+    // 再在下一帧校正会让用户看见两次跳动，且容易与 CM 的内部滚动竞争。
+    const source = sourceView;
+    source.dispatch({ effects: CmEditorView.scrollIntoView(requestedReading.pos, { y: 'start', yMargin: 24 }) });
+    source.requestMeasure({
+      read: () => null,
+      write: () => {
+        requestAnimationFrame(() => {
+          if (revision !== outlineJumpRevision || sourceView !== source || !sourceMode) return;
+          outlineJumpIndex = null;
+          editorScrollPolicy.setSuspended(false);
+          flash();
+          outlinePinnedScrollTop = pageScroller().scrollTop;
+          window.dispatchEvent(new Event('mica:reading-position-changed'));
+        });
+      },
+    });
+    return;
+  }
+  // 渲染模式的真实标题 DOM 已存在，按它的屏幕几何做一次定位。
+  restoreViewportBookmark({ offset: 0, top: 24 }, rect, (settled) => {
+    releaseTarget();
+    if (revision !== outlineJumpRevision) return;
+    if (!settled) {
+      outlineJumpIndex = null;
+      outlinePinnedIndex = null;
+      outlinePinnedScrollTop = null;
+      editorScrollPolicy.setSuspended(false);
+      scheduleOutlineTracking();
+      return;
+    }
+    outlineJumpIndex = null;
+    editorScrollPolicy.setSuspended(false);
+    flash();
+    outlinePinnedScrollTop = pageScroller().scrollTop;
+    window.dispatchEvent(new Event('mica:reading-position-changed'));
+  }, wysiwygEl);
 }
 
 // 「笔记本维护」定位：把第 index 个某类节点滚入视野并闪烁高亮。kind 与宿主扫描器对齐：
@@ -715,7 +1860,10 @@ export function scrollToHeading(index: number) {
 // DOM querySelectorAll 返回文档序 == 宿主按 .md 源码序数出的同类序号，故直接用下标命中（对标 scrollToHeading）。
 // 笔记可能刚 editor.load 还在渲染，故用 rAF 轮询几帧等元素出现（main.ts 已保证 reveal 在 load 完成后才执行）。
 export function revealNode(kind: string, index: number) {
+  commitPendingSource();
   if (sourceMode) return;
+  // 清理页“定位”必须拥有滚动控制权，不能被普通视口书签在下一帧拉回去。
+  cancelViewportRestore();
   const sel =
     kind === 'image' ? '.ProseMirror img'
     // 代码块用 NodeView 外壳 `.milkdown-code-block`，**不要用 `.cm-editor`**——后者是 CodeMirror 自己的
@@ -763,11 +1911,14 @@ function slowScrollToCenter(el: HTMLElement, onSettled: () => void) {
   };
   window.addEventListener('wheel', onUser, { passive: true });
   window.addEventListener('touchmove', onUser, { passive: true });
+  // 原生滚动条拖动不产生 wheel；用户开始新手势时立即放弃维护页旧定位。
+  window.addEventListener('pointerdown', onUser, true);
   window.addEventListener('keydown', onKey, true);
   const finish = () => {
     sc.style.overflowAnchor = prevAnchor;
     window.removeEventListener('wheel', onUser);
     window.removeEventListener('touchmove', onUser);
+    window.removeEventListener('pointerdown', onUser, true);
     window.removeEventListener('keydown', onKey, true);
     onSettled();
   };
@@ -784,11 +1935,15 @@ function slowScrollToCenter(el: HTMLElement, onSettled: () => void) {
   // 记录历史最近距离，连续 stallLimit 帧都没再拉近（真卡死/振荡）才兜底，外加一个很宽松的绝对帧上限保命。
   let bestDist = Infinity;
   let stall = 0;
+  let lastWrittenTop: number | null = null;
   const stallLimit = 150;   // 连续 ~2.5s 毫无进展才判卡死
   const hardCapFrames = 1800; // ~30s 绝对保命上限
 
   const step = () => {
     if (userInterrupted) { finish(); return; } // 用户真的滚了 → 让位
+    // 原生滚动条可能吞掉 pointer 事件；只要位置脱离上一帧由本动画写下的值，
+    // 就把控制权交给新滚动。动画期间已关闭浏览器滚动锚定，避免将其误判为手势。
+    if (lastWrittenTop != null && Math.abs(sc.scrollTop - lastWrittenTop) > 1) { finish(); return; }
 
     // 每帧重算目标并**夹在 [0, maxScroll] 内**：底部元素够不到正中时夹到底，不会卡在算出的越界值。
     const r = el.getBoundingClientRect();
@@ -802,6 +1957,7 @@ function slowScrollToCenter(el: HTMLElement, onSettled: () => void) {
     if (dist < bestDist - 1) { bestDist = dist; stall = 0; } else stall++;
 
     if (dist < 1) {
+
       sc.scrollTop = target;
       alignedFrames++;
     } else {
@@ -810,8 +1966,10 @@ function slowScrollToCenter(el: HTMLElement, onSettled: () => void) {
       // 任何程序性位移把元素挪走 → 下一帧 dist 变大、自动重新追上（不中断，这才是真正抗布局抖动的关键）。
       const decelSpeed = Math.sqrt(2 * accel * dist);
       vel = Math.min(vel + accel, maxSpeed, decelSpeed);
+
       sc.scrollTop += Math.sign(delta) * Math.min(vel, dist);
     }
+    lastWrittenTop = sc.scrollTop;
 
     frames++;
     if (stall >= stallLimit || frames >= hardCapFrames) { finish(); return; } // 卡死兜底（非距离上限）
@@ -860,19 +2018,21 @@ function onClickBelowContent(e: MouseEvent) {
   proseView.focus();
 }
 
-function onCompositionStart() {
+function onCompositionStart(event?: Event) {
+  compositionOwner = event?.target instanceof HTMLElement
+    ? event.target.closest<HTMLElement>('[contenteditable="true"],textarea,input') ?? event.target
+    : sourceMode ? sourceView?.contentDOM ?? null : proseView?.dom ?? null;
+  compositionEpoch++;
   composing = true;
-  // Show the committed total + 1 for the single character being composed,
-  // regardless of how many pinyin letters are typed.
-  notifyStats(committedWords, committedChars + 1);
+  // 组合输入未提交时保留已提交统计，不猜测候选最终有几个字符。
 }
 
-function onCompositionEnd() {
-  // markdownUpdated / input fires right after with the committed text, which
-  // recomputes the real count via computeAndSendStats.
+function onCompositionEnd(event?: Event) {
+  if (event?.target instanceof Node && compositionOwner && !compositionOwner.contains(event.target)) return;
   composing = false;
-  // 注：图片改块级独占后，IME 永远在普通段落里输入、不会把文字混进图块，故不再需要组合结束后的「图独占规范化 /
-  // 光标重定向」补做（旧行内方案才需要，已随重定向一起删除）。
+  compositionOwner = null;
+  scheduleOutlineRefresh();
+  scheduleRenderDerivations();
 }
 
 // 段落类快捷键（Ctrl+1~6 标题 / Ctrl+0 正文 / Ctrl+Shift+Q 引用 / Ctrl+Shift+K 代码块）。
@@ -899,9 +2059,12 @@ const paragraphKeymap = $prose(() =>
     'Mod-Shift-k': runCmd('codeBlock'),
     'Mod-Shift-m': runCmd('mathBlock'),    // 公式块（对标 Typora 的 Ctrl+Shift+M）
     'Mod-Shift-[': runCmd('orderedList'),  // 有序列表（对标 Typora）
+    'Mod-Shift-{': runCmd('orderedList'),  // 真机 Shift+[ 的 event.key 是 {
     'Mod-Shift-]': runCmd('bulletList'),   // 无序列表（对标 Typora）
+    'Mod-Shift-}': runCmd('bulletList'),   // 真机 Shift+] 的 event.key 是 }
     'Mod-Shift-x': runCmd('taskList'),     // 任务列表（对标 Typora）
     'Mod-Shift-d': (state, dispatch) => insertDetailsBlock(state, dispatch),  // 插入折叠块（details）
+    'Mod-Shift-h': runCmd('hr'),           // 分隔线（Horizontal rule）
     // 插入表格（Ctrl+Shift+T）：打开宿主的 WinUI 插入对话框（行/列/对齐），而非直接插默认表格。
     // 编辑器持有焦点时菜单的 XAML 快捷键收不到键，故经 host.shortcut 转发给宿主弹窗。
     // **光标在表格里则不嵌套**：直接吞掉按键、什么都不做（对标 Typora，无任何提示）。
@@ -917,8 +2080,18 @@ const paragraphKeymap = $prose(() =>
     // 同理同时绑基础键 `4`（prosemirror-keymap 的 baseName 回退路径），保证真机命中。
     'Mod-Shift-$': runCmd('mathInline'),
     'Mod-Shift-4': runCmd('mathInline'),
-    // Ctrl+A 渐进选择（对标 Typora）：表格内第1次选单元格、第2次整表、第3次整文档；表外/兜底走 selectAll 选整文档。
-    'Mod-a': (state, dispatch, view) => (view && tableSelectAll(view)) || selectAll(state, dispatch),
+    'Mod-b': runCmd('bold'),
+    'Mod-i': runCmd('italic'),
+    'Mod-k': runCmd('link'),
+    // Ctrl+A 渐进选择（对标 Typora）：表格内第1次选单元格、第2次整表、第3次整文档；
+    // 第三次直接构造 AllSelection，避免复用第一次 dispatch 前的旧 state 导致整表 CellSelection 没有真正升级。
+    'Mod-a': (state, dispatch, view) => {
+      if (view && tableSelectAll(view)) return true;
+      const current = view?.state ?? state;
+      const targetDispatch = view?.dispatch ?? dispatch;
+      if (targetDispatch) targetDispatch(current.tr.setSelection(new AllSelection(current.doc)));
+      return true;
+    },
   }),
 );
 
@@ -934,11 +2107,40 @@ const headingBackspaceToParagraph: Command = (state, dispatch) => {
   const { $from } = selection;
   if ($from.parent.type.name !== 'heading') return false;
   if ($from.parentOffset !== 0) return false; // 仅在标题最前面触发
+
   const paragraph = state.schema.nodes.paragraph;
   if (!paragraph) return false;
   if (dispatch) dispatch(state.tr.setNodeMarkup($from.before(), paragraph));
   return true;
 };
+
+// Mica 把源码中的普通单换行作为“同一段内换行”显示，因此 Shift+Enter 应直接
+// 创建 isInline hardbreak。Milkdown 默认 hardbreak 会按 CommonMark 写成 `\` + 换行，
+// 虽然语法合法，却会在源码模式暴露一个用户没有输入的反斜杠。
+function insertInlineHardbreak(view: ProseEditorView): boolean {
+  const { state } = view;
+  // 块边缘本身不是行内容器。直接 replaceSelectionWith(hardbreak) 会让 transform 先补一个
+  // paragraph 再插入 br，一次 Shift+Enter 因而显示成两条空行。边缘只需物化为一条
+  // 可编辑空段；之后用户若在该段内再次 Shift+Enter，才是真正的段内换行。
+  if (state.selection instanceof BlockEdgeSelection) return materializeBlockEdge(view);
+  // 直接点击选中的原子块也按“块后新行”处理，不能让 hardbreak 替换并删除整块。
+  if (state.selection instanceof NodeSelection) {
+    const edge = createBlockEdgeSelection(state.doc, state.selection.from, 1);
+    if (edge) {
+      view.dispatch(state.tr.setSelection(edge).setMeta('addToHistory', false));
+      return materializeBlockEdge(view);
+    }
+  }
+  const hardbreak = state.schema.nodes.hardbreak;
+  if (!hardbreak || state.selection.$from.parent.type.spec.code) return false;
+  try {
+    const node = hardbreak.create({ isInline: true });
+    view.dispatch(state.tr.replaceSelectionWith(node).scrollIntoView());
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // 插入折叠块（mica_details = 空标题 summary + 一个空正文段），光标落进 summary 直接打标题。
 // 用 function 声明保证被上方 paragraphKeymap（懒求值）引用时已提升。
@@ -958,100 +2160,234 @@ function insertDetailsBlock(state: EditorState, dispatch?: (tr: Transaction) => 
   return true;
 }
 
-// 折叠标题里按 Enter → 跳到正文第一块（不在 summary 内换行、也不会再生成第二个 summary）。
-function enterInDetailsSummary(view: ProseEditorView): boolean {
-  const { selection } = view.state;
-  if (!selection.empty) return false;
-  const { $from } = selection;
-  if ($from.parent.type.name !== 'details_summary') return false;
-  const after = $from.after($from.depth);           // details_summary 之后（details 内、正文前）
-  const sel = Selection.near(view.state.doc.resolve(after), 1);
-  view.dispatch(view.state.tr.setSelection(sel).scrollIntoView());
+// 折叠标题的 Enter / Shift+Enter：在光标处拆开标题，右半部分成为正文首段。
+// summary 必须保持唯一且单行，不能在内部插 hardbreak。
+function splitDetailsSummary(view: ProseEditorView): boolean {
+  const { state } = view;
+  const { selection } = state;
+  if (!(selection instanceof TextSelection)) return false;
+  const { $from, $to } = selection;
+  if ($from.parent.type.name !== 'details_summary' || $to.parent !== $from.parent) return false;
+  const summary = $from.parent;
+  const summaryPos = $from.before();
+
+  const paragraph = state.schema.nodes.paragraph;
+  if (!paragraph) return false;
+
+  const fromOffset = selection.from - summaryPos - 1;
+  const toOffset = selection.to - summaryPos - 1;
+  const left = summary.content.cut(0, fromOffset);
+  const right = summary.content.cut(toOffset, summary.content.size);
+  const nextSummary = summary.type.create(summary.attrs, left, summary.marks);
+  const nextParagraph = paragraph.create(null, right);
+  let tr = state.tr.replaceWith(
+    summaryPos,
+    summaryPos + summary.nodeSize,
+    Fragment.fromArray([nextSummary, nextParagraph]),
+  );
+  const paragraphPos = summaryPos + nextSummary.nodeSize;
+  tr = tr.setSelection(TextSelection.create(tr.doc, paragraphPos + 1));
+  view.dispatch(tr.scrollIntoView());
   return true;
 }
 
-// 退格「跳进」行内公式/行内代码/公式块（对标代码块：删到其边界自动进入而非直接删）。
-// 不依赖 ProseMirror 默认 selectNodeBackward（对 atom 行为不稳），显式判断：
-//   · 光标紧跟在 math_inline / inline_code 之后 → 选中它（其 nodeView 的 selectNode 打开编辑框）；
-//   · 光标在文本块行首、上一个兄弟是 math_block → 选中它。
-const enterEmbedOnBackspace: Command = (state, dispatch) => {
-  const { selection } = state;
-  if (!selection.empty) return false;
-  const { $from } = selection;
-  const nb = $from.nodeBefore;
-  // 行内公式/行内代码：光标紧跟其后 → 退格先选中、再退格才删（对标 Typora、避免误删）。
-  // （图片的退格/前删/方向键已全部移到 handleImageKeys 统一处理，这里不再涉及 image。）
-  if (nb && (nb.type.name === 'math_inline' || nb.type.name === 'inline_code')) {
-    const pos = $from.pos - nb.nodeSize;
-    if (dispatch) dispatch(state.tr.setSelection(NodeSelection.create(state.doc, pos)));
-    return true;
-  }
-  if ($from.parentOffset === 0) {
-    const before = $from.before();
-    const prev = state.doc.resolve(before).nodeBefore;
-    if (prev && prev.type.name === 'math_block') {
-      const pos = before - prev.nodeSize;
-      if (dispatch) dispatch(state.tr.setSelection(NodeSelection.create(state.doc, pos)));
-      return true;
-    }
-  }
-  return false;
-};
-
-// 方向键进入行内公式/行内代码编辑（atom 节点无法内部逐字走，按方向键进入编辑框）。
-// 从「左」按 → 进入落源码开头（紧贴开区分符）；从「右」按 ← 进入落末尾（见 setNextOpenAtStart）。
-const INLINE_EMBED_NAMES = new Set(['math_inline', 'inline_code']);
-function enterEmbedOnArrow(view: ProseEditorView, dir: 1 | -1): boolean {
-  const { selection } = view.state;
-  if (!selection.empty) return false;
-  const { $from } = selection;
-  if (dir > 0) {
-    const after = $from.nodeAfter;
-    if (after && INLINE_EMBED_NAMES.has(after.type.name)) {
-      setNextOpenAtStart(true);
-      view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, $from.pos)));
-      return true;
-    }
-  } else {
-    const before = $from.nodeBefore;
-    if (before && INLINE_EMBED_NAMES.has(before.type.name)) {
-      setNextOpenAtStart(false);
-      view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, $from.pos - before.nodeSize)));
-      return true;
-    }
-  }
-  return false;
+function runBaseEnter(view: ProseEditorView): boolean {
+  return baseKeymap.Enter(view.state, view.dispatch, view);
 }
 
-// 在「空区分符对」中间输入内容字符 → 转成行内代码/公式原子节点并打开编辑框。
-// 修「先打两个反引号（或两个 $）、把光标放中间、再往里输入时不渲染」（用户反馈 item 3）。
-// **触发极窄**：① 单个、非空白、非区分符本身的字符；② 光标前一字符 == 后一字符 == 同一个区分符（`/$）。
-// 注意这**不是**「拦开头区分符」（历史一切 bug 的根因——见 CLAUDE.md）：它要求用户已显式摆好一对空
-// 区分符、并把光标置于其间，再输入内容时才转换。故不影响：
-//   · 正常从左往右打 `code`/`$x$`（仍走各自的「闭合区分符」输入规则）；
-//   · 三反引号 ``` 代码围栏 / `$$ ` 公式块（输入的是区分符本身，直接 return false 交回默认）；
-//   · 字面 `$5`（只打了一个 $、光标不在空对中间，不触发）。
-function fillEmptyEmbedPair(view: ProseEditorView, from: number, to: number, text: string): boolean {
-  if (from !== to) return false;                        // 有选区覆盖输入 → 交回默认
-  if (text.length !== 1 || !text.trim()) return false; // 仅单个非空白字符
-  if (text === '`' || text === '$') return false;       // 输入区分符本身 → 交回默认（建围栏/字面字符）
+/** 列表首段承载标记；把当前视觉行移入后续引用，不能直接用引用替换首段。 */
+function wrapListLineInBlockquote(view: ProseEditorView): boolean {
   const { state } = view;
-  const $from = state.doc.resolve(from);
-  if (!$from.parent.inlineContent) return false;
-  // 光标前后都得在同一文本块内有字符（排除块边界）
-  if ($from.parentOffset < 1 || $from.parentOffset >= $from.parent.content.size) return false;
-  const before = state.doc.textBetween(from - 1, from);
-  const after = state.doc.textBetween(from, from + 1);
-  if (before !== after) return false; // 必须是「一对相同区分符」夹住光标
-  const typeName = before === '`' ? 'inline_code' : before === '$' ? 'math_inline' : null;
-  if (!typeName) return false;
-  const type = state.schema.nodes[typeName];
-  if (!type) return false;
-  // 用「含刚输入字符的原子节点」替换这对空区分符，并选中它 → nodeView.selectNode 打开编辑框、光标落末尾，
-  // 之后的输入直接进入该节点的编辑框。
-  const tr = state.tr.replaceWith(from - 1, from + 1, type.create(null, state.schema.text(text)));
-  tr.setSelection(NodeSelection.create(tr.doc, from - 1));
+  const { selection } = state;
+  if (!(selection instanceof TextSelection) || !selection.$from.sameParent(selection.$to)) return false;
+  const $from = selection.$from;
+  if ($from.parent.type.name !== 'paragraph' || $from.node($from.depth - 1).type.name !== 'list_item') return false;
+  const paragraph = $from.parent;
+  let lineStart = 0;
+  paragraph.forEach((node, offset) => {
+    if (node.type.name === 'hardbreak' && offset < $from.parentOffset) lineStart = offset + node.nodeSize;
+  });
+  const quote = state.schema.nodes.blockquote;
+  if (!quote) return false;
+  const leading = paragraph.copy(paragraph.content.cut(0, Math.max(0, lineStart - 1)));
+  const quoted = paragraph.copy(paragraph.content.cut(lineStart));
+  const keepLeading = lineStart > 0 || $from.index($from.depth - 1) === 0;
+  const replacement = Fragment.fromArray([...(keepLeading ? [leading] : []), quote.create(null, quoted)]);
+  const pos = $from.before();
+  const tr = state.tr.replaceWith(pos, $from.after(), replacement);
+  tr.setSelection(TextSelection.create(tr.doc, pos + (keepLeading ? leading.nodeSize : 0) + 2
+    + $from.parentOffset - lineStart));
   view.dispatch(tr.scrollIntoView());
+  return true;
+}
+
+/** 引用内部先分段；空引用段只退出引用，下一次 Enter 才轮到外层列表。 */
+function handleBlockquoteEnter(view: ProseEditorView): boolean {
+  const { selection } = view.state;
+  if (!(selection instanceof TextSelection) || !selection.empty) return false;
+  const $from = selection.$from;
+  if ($from.depth < 2 || $from.node($from.depth - 1).type.name !== 'blockquote') return false;
+  return $from.parent.content.size === 0
+    ? lift(view.state, view.dispatch)
+    : splitBlock(view.state, view.dispatch);
+}
+
+/**
+ * 非空文本选区的 Enter / Ctrl+Enter 都先删除选区再执行标准分行；列表由 ProseMirror
+ * 自己生成同级项。通用块拖选则用一个空正文替换整段范围，避免退出逻辑把光标送进后继块。
+ */
+function handleSelectionEnter(view: ProseEditorView): boolean {
+  const { selection } = view.state;
+  if (selection.empty) return false;
+  if (selection instanceof TextSelection) {
+    const item = listItemContextAt(selection.$from);
+    if (!item) return runBaseEnter(view);
+
+    // 同一项内让官方 splitListItem 一笔完成；跨项时先在临时 state 删除范围，再把“分项”步骤
+    // 合并回原事务，确保尾部文本成为新的同级列表项，同时撤销仍只有一步。
+    const split = splitListItem(item.node.type);
+    if (selection.$from.sameParent(selection.$to)) {
+      if (split(view.state, view.dispatch)) return true;
+      return runBaseEnter(view);
+    }
+    let tr = view.state.tr.deleteSelection();
+    const intermediate = view.state.apply(tr);
+    let splitTransaction: Transaction | null = null;
+    if (!split(intermediate, (next) => { splitTransaction = next; }) || !splitTransaction) {
+      return runBaseEnter(view);
+    }
+    for (const step of (splitTransaction as Transaction).steps) tr = tr.step(step);
+    try {
+      tr = tr.setSelection(Selection.fromJSON(
+        tr.doc,
+        (splitTransaction as Transaction).selection.toJSON(),
+      ));
+    } catch { /* 保留组合事务的映射选区 */ }
+    view.dispatch(tr.scrollIntoView());
+    return true;
+  }
+  if (!(selection instanceof BlockRangeSelection) && !(selection instanceof AllSelection)) return false;
+
+  const paragraph = view.state.schema.nodes.paragraph?.createAndFill();
+  if (!paragraph) return false;
+  const insertion = selection.from;
+  let tr = view.state.tr.replaceSelectionWith(paragraph);
+  try {
+    tr = tr.setSelection(TextSelection.create(
+      tr.doc,
+      Math.max(1, Math.min(insertion + 1, tr.doc.content.size)),
+    ));
+  } catch { /* replaceSelectionWith 已提供合法回退选区 */ }
+  view.dispatch(tr.scrollIntoView());
+  return true;
+}
+
+/** 标题的 Shift+Enter 与普通 Enter 完全一致。 */
+function handleHeadingEnter(view: ProseEditorView): boolean {
+  return view.state.selection.$from.parent.type.name === 'heading' && runBaseEnter(view);
+}
+
+/** Ctrl+Enter 从任意层级列表直接落到最外层列表之后的普通段落。 */
+function exitOutermostList(view: ProseEditorView): boolean {
+  const $from = view.state.selection.$from;
+  let listDepth = -1;
+  for (let depth = 1; depth <= $from.depth; depth++) {
+    const name = $from.node(depth).type.name;
+    if (name === 'bullet_list' || name === 'ordered_list') {
+      listDepth = depth;
+      break;
+    }
+  }
+  if (listDepth < 0) return false;
+
+  const paragraph = view.state.schema.nodes.paragraph;
+  if (!paragraph) return false;
+  const after = $from.after(listDepth);
+  const next = view.state.doc.resolve(after).nodeAfter;
+  let tr = view.state.tr;
+  if (!(next?.type.name === 'paragraph' && next.content.size === 0)) {
+    const inserted = paragraph.createAndFill();
+    if (!inserted) return false;
+    tr = tr.insert(after, inserted);
+  }
+  tr = tr.setSelection(TextSelection.create(tr.doc, after + 1));
+  view.dispatch(tr.scrollIntoView());
+  return true;
+}
+
+function enclosingBlockAt(
+  view: ProseEditorView,
+  names: ReadonlySet<string>,
+): { node: ProseNode; pos: number } | null {
+  const $from = view.state.selection.$from;
+  for (let depth = $from.depth; depth > 0; depth--) {
+    const node = $from.node(depth);
+    if (names.has(node.type.name)) return { node, pos: $from.before(depth) };
+  }
+  return null;
+}
+
+const ctrlExitContainerNames = new Set(['mica_details', 'blockquote']);
+const escapeContainerNames = new Set(['table', 'mica_details']);
+
+/** Ctrl+Enter 退出当前容器，落到容器后的真实正文行。 */
+function exitEnclosingCtrlBlock(view: ProseEditorView): boolean {
+  const block = enclosingBlockAt(view, ctrlExitContainerNames);
+  return !!block && exitBlockBelow(view, block.pos);
+}
+
+/** 空引用行首退格先解除引用，不允许块边界搜索越过引用跳到上一语义块。 */
+function liftEmptyBlockquoteOnBackspace(view: ProseEditorView): boolean {
+  const { selection } = view.state;
+  if (
+    !(selection instanceof TextSelection) ||
+    !selection.empty ||
+    selection.$from.parent.type.name !== 'paragraph' ||
+    selection.$from.parent.content.size !== 0 ||
+    selection.$from.parentOffset !== 0
+  ) return false;
+  const quote = enclosingBlockAt(view, new Set(['blockquote']));
+  if (!quote || quote.node.childCount !== 1) return false;
+  return lift(view.state, view.dispatch);
+}
+
+/**
+ * Ctrl+Enter 的通用回退：列表先退出，块选区/边缘及折叠块、引用进入下一行；
+ * 普通正文与 Enter 相同。引用若要保留在内部换行，统一使用 Shift+Enter。
+ */
+function handleCtrlEnter(view: ProseEditorView): boolean {
+  if (exitOutermostList(view)) return true;
+  if (handleBlockBoundaryEnter(view)) return true;
+  if (exitEnclosingCtrlBlock(view)) return true;
+  return runBaseEnter(view);
+}
+
+/** Esc 只退出当前选择层，不让 ProseMirror 默认把普通光标升级成父节点选择。 */
+function handleEscape(view: ProseEditorView): boolean {
+  const { selection } = view.state;
+  // 逐层退出：表格嵌在折叠块中时，第一次 Esc 先离开表格，第二次再离开折叠块。
+  const container = enclosingBlockAt(view, escapeContainerNames);
+  if (container) {
+    const edge = createBlockEdgeSelection(view.state.doc, container.pos, 1);
+    if (!edge) return true;
+    view.dispatch(
+      view.state.tr
+        .setSelection(edge)
+        .setMeta('addToHistory', false)
+        .scrollIntoView(),
+    );
+    return true;
+  }
+  if (selection instanceof BlockEdgeSelection || selection.empty) return true;
+  if (selection instanceof NodeSelection) {
+    const edge = createBlockEdgeSelection(view.state.doc, selection.from, 1);
+    if (edge) {
+      view.dispatch(view.state.tr.setSelection(edge).setMeta('addToHistory', false));
+      return true;
+    }
+  }
+  const collapsed = Selection.near(view.state.doc.resolve(selection.head), 1);
+  view.dispatch(view.state.tr.setSelection(collapsed).setMeta('addToHistory', false));
   return true;
 }
 
@@ -1074,478 +2410,51 @@ const mathBlockAutoEditPlugin = $prose(() =>
       if (isEmptyMathBlock($from.parent)) blockPos = $from.before();
       else if (isEmptyMathBlock($from.nodeAfter)) blockPos = $from.pos;
       if (blockPos == null) return null;
+      requestMathBlockAutoEdit(blockPos);
       return newState.tr.setSelection(NodeSelection.create(newState.doc, blockPos));
     },
   }),
 );
 
-// 插入 atom 嵌入节点（公式 / 行内代码，供菜单/快捷键/输入 `$`、反引号调用）。插入后把 NodeSelection
-// 落到新节点上 → 其 nodeView 的 selectNode 自动打开编辑框，「插入即可输入」。选区移开/失焦再提交。
-function insertAtomNode(typeName: 'math_inline' | 'math_block' | 'inline_code'): Command {
+// 块公式仍是 atom；菜单插入后选中节点，由原有 NodeView 进入编辑态。
+function insertMathBlockNode(): Command {
   return (state, dispatch) => {
-    const type = state.schema.nodes[typeName];
+    const type = state.schema.nodes.math_block;
     if (!type) return false;
     if (dispatch) {
-      const from = state.selection.from;
-      let tr = state.tr.replaceSelectionWith(type.create());
-      // 插入块级节点可能拆分段落，新节点不一定就在光标前；在插入点附近扫描定位它再选中。
-      let foundPos = -1;
-      tr.doc.nodesBetween(
-        Math.max(0, from - 2),
-        Math.min(tr.doc.content.size, from + 3),
-        (n, pos) => {
-          if (foundPos < 0 && n.type === type) foundPos = pos;
-        },
-      );
-      if (foundPos >= 0) tr = tr.setSelection(NodeSelection.create(tr.doc, foundPos));
+      const inserted = insertBoundaryNode(state, type.create());
+      let tr = inserted.tr;
+      if (tr.doc.nodeAt(inserted.nodePos)?.type === type) {
+        requestMathBlockAutoEdit(inserted.nodePos);
+        tr = tr.setSelection(NodeSelection.create(tr.doc, inserted.nodePos));
+      }
       dispatch(tr.scrollIntoView());
     }
     return true;
   };
 }
-const insertMathInline = insertAtomNode('math_inline');
-const insertMathBlock = insertAtomNode('math_block');
-const insertInlineCode = insertAtomNode('inline_code');
+const insertMathBlock = insertMathBlockNode();
 
-// ===== 行内公式/行内代码「光标靠近才显露源码/反引号」=====（对标 Typora，配合 inlineEmbedView 三态）
-// 给「光标紧贴在某行内嵌入节点之前/之后」或「该节点被 NodeSelection 选中」的 math_inline / inline_code
-// 打一个 node decoration（spec.embedActive）。nodeView 据此切到显露/编辑态。相邻判断天然满足：光标在
-// 首个区分符前一位 / 末个区分符后一位才触发，再远一字符（nodeBefore/After 不是嵌入节点）就不触发。
-const isInlineEmbed = (n: import('@milkdown/prose/model').Node | null | undefined) =>
-  !!n && (n.type.name === 'math_inline' || n.type.name === 'inline_code');
-
-const inlineEmbedRevealPlugin = $prose(() =>
-  new Plugin({
-    props: {
-      decorations(state) {
-        const sel = state.selection;
-        const decos: Decoration[] = [];
-        const mark = (from: number, to: number) =>
-          decos.push(Decoration.node(from, to, { class: 'mica-embed-active' }, { embedActive: true }));
-        if (sel instanceof NodeSelection && isInlineEmbed(sel.node)) {
-          mark(sel.from, sel.to);
-        } else if (sel.empty) {
-          const $pos = sel.$from;
-          const before = $pos.nodeBefore;
-          const after = $pos.nodeAfter;
-          if (isInlineEmbed(before)) mark($pos.pos - before!.nodeSize, $pos.pos);
-          if (isInlineEmbed(after)) mark($pos.pos, $pos.pos + after!.nodeSize);
-        }
-        return decos.length ? DecorationSet.create(state.doc, decos) : DecorationSet.empty;
-      },
-    },
-  }),
-);
-
-// ===== 图片（行内原子节点，见 imageNode.ts）：严格独占一行 + 贴图竖线 + 绿/蓝点击 + 删除 =====
-// 模型（2026-06 最终定稿）：图是行内 atom，图前 = 段落 offset 0（图左侧）、图后 = offset 1（图右侧）。
-//   · 删空行：完全交给 PM 原生段落合并（图前/两图间/末尾空行都能自然删掉，零掩盖代码）——这是回行内的根本理由。
-//   · 独占一行：靠「图旁打字→另起一行」保证。优先 proactive（typeBesideImageToNewLine：打字前就把字送到上/下一段，
-//     英文无跳跃），兜底 reactive（imageOwnLinePlugin 的 appendTransaction + compositionend：拼音组合后把混进图段的
-//     文字拆成独占段，组合期 view.composing 跳过以免打断 IME）。
-//   · 贴图竖线：imageCaretPlugin 自绘（原生 caret 只有文字高、贴高图底角看不清）。
-//   · 绿/蓝点击：imageClickPlugin 按点击横坐标落到图前/图后。
-//   · 删除：图前 Del / 图后退格 走 PM 原生「先选中图、再删」两步；二次确认（设置开启）走 handleImageDelete 红框。
-
-// 「图类」行内原子：独立图 image 与图片组 imageGroup 都按「独占一行」处理（组就是「多图当一张大图」对待）。
-function isImageLikeNode(n: ProseNode | null | undefined): boolean {
-  return !!n && (n.type.name === 'image' || n.type.name === 'imageGroup');
+// ===== 图片/图册：块级原子节点 =====
+// 节点内部保留裁剪、翻转、组内选择和拖拽；外侧边界、删除、导航与列表容器交给 blockBoundary。
+/**
+ * 在列表里插图时保证图片/图册拥有独立列表项。
+ * 当前项已经是刚由 Enter 创建的空项时直接复用；若仍无条件创建兄弟项，会把原空项遗留成
+ * “只有圆点的空行”，随后粘贴的图片则落在下一项。
+ */
+function prepareDedicatedImageListItem(view: ProseEditorView): void {
+  const { selection } = view.state;
+  if (!(selection instanceof TextSelection) || !selection.empty) return;
+  const context = listItemContextAt(selection.$from);
+  if (!context) return;
+  const currentIsReusableEmptyItem =
+    context.node.childCount === 1 &&
+    context.node.firstChild === selection.$from.parent &&
+    selection.$from.parent.type.name === 'paragraph' &&
+    selection.$from.parent.content.size === 0;
+  if (currentIsReusableEmptyItem) return;
+  insertEmptyListItemBeside(view, selection.$from, 1);
 }
-
-// 一个节点（段落）里是否含图类（image / imageGroup）子节点。
-function nodeHasImage(node: ProseNode): boolean {
-  let has = false;
-  node.forEach((c) => { if (isImageLikeNode(c)) has = true; });
-  return has;
-}
-
-// 把「含图类 + 其它内容」的段落，按图类边界拆成多个块：每个图类节点独占一段，文字各自成段。
-function splitParagraphByImages(schema: import('@milkdown/prose/model').Schema, para: ProseNode): ProseNode[] {
-  const paragraph = schema.nodes.paragraph;
-  const out: ProseNode[] = [];
-  let run: ProseNode[] = [];
-  const flush = () => { if (run.length) { out.push(paragraph.create(para.attrs, run)); run = []; } };
-  para.forEach((child) => {
-    if (isImageLikeNode(child)) { flush(); out.push(paragraph.create(para.attrs, child)); }
-    else run.push(child);
-  });
-  flush();
-  return out.length ? out : [para];
-}
-
-// 兜底规范化：扫出所有「图片没独占一段」的段落（图 + 别的内容混在一段），拆成「每图独占一段」。
-// 从后往前替换以免位置漂移；选区用 mapping 贴回最近的合法位置。返回 null 表示无需改动。
-function buildImageOwnLineTr(state: EditorState): Transaction | null {
-  const violations: { pos: number; node: ProseNode }[] = [];
-  state.doc.descendants((node, pos) => {
-    if (node.type.name !== 'paragraph') return undefined;
-    if (!nodeHasImage(node)) return false;        // 段内无图，无需深入（图只可能在段落里）
-    if (node.childCount === 1) return false;       // 已是「独占一图」段
-    violations.push({ pos, node });
-    return false;
-  });
-  if (violations.length === 0) return null;
-  const tr = state.tr;
-  for (let i = violations.length - 1; i >= 0; i--) {
-    const { pos, node } = violations[i];
-    tr.replaceWith(pos, pos + node.nodeSize, splitParagraphByImages(state.schema, node));
-  }
-  const mapped = tr.mapping.map(state.selection.from, 1);
-  tr.setSelection(Selection.near(tr.doc.resolve(Math.min(mapped, tr.doc.content.size)), -1));
-  return tr;
-}
-
-const imageOwnLineKey = new PluginKey('mica-image-ownline');
-// reactive 兜底：任何把「图 + 别的内容」混进一段的编辑发生后，拆成每图独占。组合期跳过（compositionend 再补）。
-const imageOwnLinePlugin = $prose(() =>
-  new Plugin({
-    key: imageOwnLineKey,
-    appendTransaction: (trs, _old, newState) => {
-      if (!trs.some((tr) => tr.docChanged)) return null;
-      if (proseView?.composing) return null; // IME 组合中不动结构，避免打断输入法（首字母复制等）
-      return buildImageOwnLineTr(newState);
-    },
-  }),
-);
-
-// proactive 独占：光标紧贴图片时直接打字 → 文字进上一段末尾 / 下一段开头（无相邻文本段则新建一段）。
-// 英文/数字/直接输入走这里，打字前就落到正确位置、无跳跃。组合输入（拼音）不在此触发（走 compositionend 兜底）。
-function typeBesideImageToNewLine(view: ProseEditorView, from: number, to: number, text: string): boolean {
-  if (from !== to) return false;
-  if (view.composing) return false;
-  const state = view.state;
-  const $from = state.doc.resolve(from);
-  if (!$from.parent.inlineContent) return false;
-  if ($from.parent.type.name !== 'paragraph') return false;
-  const paragraph = state.schema.nodes.paragraph;
-  if (!paragraph) return false;
-  const textNode = state.schema.text(text);
-  const after = $from.nodeAfter;
-  const before = $from.nodeBefore;
-
-  // 图前打字（光标在段首、其后第一个是图类）→ 送到「上一段（普通文本段）末尾」，否则在图段上方新建段。
-  if (isImageLikeNode(after) && $from.parentOffset === 0) {
-    const boundary = $from.before();
-    const prev = state.doc.resolve(boundary).nodeBefore;
-    if (prev && prev.type.name === 'paragraph' && !nodeHasImage(prev)) {
-      const at = boundary - 1; // 上一段内容末尾
-      const tr = state.tr.insert(at, textNode);
-      tr.setSelection(TextSelection.create(tr.doc, at + text.length));
-      view.dispatch(tr.scrollIntoView());
-    } else {
-      const tr = state.tr.insert(boundary, paragraph.create(null, textNode));
-      tr.setSelection(TextSelection.create(tr.doc, boundary + 1 + text.length));
-      view.dispatch(tr.scrollIntoView());
-    }
-    return true;
-  }
-
-  // 图后打字（光标在段末、其前一个是图类）→ 送到「下一段（普通文本段）开头」，否则在图段下方新建段。
-  if (isImageLikeNode(before) && $from.parentOffset === $from.parent.content.size) {
-    const boundary = $from.after();
-    const next = state.doc.resolve(boundary).nodeAfter;
-    if (next && next.type.name === 'paragraph' && !nodeHasImage(next)) {
-      const at = boundary + 1; // 下一段内容开头
-      const tr = state.tr.insert(at, textNode);
-      tr.setSelection(TextSelection.create(tr.doc, at + text.length));
-      view.dispatch(tr.scrollIntoView());
-    } else {
-      const tr = state.tr.insert(boundary, paragraph.create(null, textNode));
-      tr.setSelection(TextSelection.create(tr.doc, boundary + 1 + text.length));
-      view.dispatch(tr.scrollIntoView());
-    }
-    return true;
-  }
-  return false;
-}
-
-// 拼音「直接落到下一行」：组合开始时若光标紧贴图片，把光标移到真实文本位（上一段末尾 / 下一段开头 / 新空段），
-// 让组合在那进行。与 typeBesideImageToNewLine（英文）同样的落点策略，区别是这里不带文字、只移光标（组合随后落字）。
-function relocateCaretBesideImageForComposition(view: ProseEditorView): void {
-  const state = view.state;
-  const sel = state.selection;
-  if (!sel.empty) return;
-  const $from = sel.$from;
-  if (!$from.parent.inlineContent) return;
-  if ($from.parent.type.name !== 'paragraph') return;
-  const paragraph = state.schema.nodes.paragraph;
-  if (!paragraph) return;
-  const after = $from.nodeAfter;
-  const before = $from.nodeBefore;
-
-  // 图前（段首、其后是图类）→ 上一段末尾，否则图上方新空段。
-  if (isImageLikeNode(after) && $from.parentOffset === 0) {
-    const boundary = $from.before();
-    const prev = state.doc.resolve(boundary).nodeBefore;
-    if (prev && prev.type.name === 'paragraph' && !nodeHasImage(prev)) {
-      view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, boundary - 1)));
-    } else {
-      const tr = state.tr.insert(boundary, paragraph.create());
-      tr.setSelection(TextSelection.create(tr.doc, boundary + 1));
-      view.dispatch(tr);
-    }
-    return;
-  }
-  // 图后（段末、其前是图类）→ 下一段开头，否则图下方新空段。
-  if (isImageLikeNode(before) && $from.parentOffset === $from.parent.content.size) {
-    const boundary = $from.after();
-    const next = state.doc.resolve(boundary).nodeAfter;
-    if (next && next.type.name === 'paragraph' && !nodeHasImage(next)) {
-      view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, boundary + 1)));
-    } else {
-      const tr = state.tr.insert(boundary, paragraph.create());
-      tr.setSelection(TextSelection.create(tr.doc, boundary + 1));
-      view.dispatch(tr);
-    }
-    return;
-  }
-}
-
-// 图前退格（光标在段首、其后是图 = 图前竖线）：图前 ≡ 上一段末尾，故退格删上一段的最后一个字；
-// 上一段是独占图 → 选中那张图（再退才删，两步删除）；上一段是空段 / 文首 → 交回 PM 默认（空段+图原生合并，图独占不变）。
-function backspaceBeforeImage(view: ProseEditorView): boolean {
-  const state = view.state;
-  const sel = state.selection;
-  if (!sel.empty) return false;
-  const $from = sel.$from;
-  if ($from.parentOffset !== 0 || !isImageLikeNode($from.nodeAfter)) return false;
-  const boundary = $from.before();
-  const prev = state.doc.resolve(boundary).nodeBefore;
-  if (!prev || prev.type.name !== 'paragraph') return false; // 文首/非段落 → 默认
-  if (prev.childCount === 1 && isImageLikeNode(prev.firstChild)) {
-    view.dispatch(state.tr.setSelection(NodeSelection.create(state.doc, boundary - prev.nodeSize + 1)).scrollIntoView());
-    return true;
-  }
-  if (prev.content.size > 0 && prev.lastChild?.isText) {
-    view.dispatch(state.tr.delete(boundary - 2, boundary - 1).scrollIntoView()); // 删上一段最后一个字符
-    return true;
-  }
-  return false; // 空段 → 默认（原生合并删空段）
-}
-
-// 图后前删（光标在段末、其前是图 = 图后竖线）：图后 ≡ 下一段开头，故 Delete 删下一段的第一个字；
-// 下一段是独占图 → 选中那张图；下一段是空段 / 文末 → 交回 PM 默认（原生合并删空段）。
-function deleteForwardAfterImage(view: ProseEditorView): boolean {
-  const state = view.state;
-  const sel = state.selection;
-  if (!sel.empty) return false;
-  const $from = sel.$from;
-  if ($from.parentOffset !== $from.parent.content.size || !isImageLikeNode($from.nodeBefore)) return false;
-  const boundary = $from.after();
-  const next = state.doc.resolve(boundary).nodeAfter;
-  if (!next || next.type.name !== 'paragraph') return false;
-  if (next.childCount === 1 && isImageLikeNode(next.firstChild)) {
-    view.dispatch(state.tr.setSelection(NodeSelection.create(state.doc, boundary + 1)).scrollIntoView());
-    return true;
-  }
-  if (next.content.size > 0 && next.firstChild?.isText) {
-    view.dispatch(state.tr.delete(boundary + 1, boundary + 2).scrollIntoView()); // 删下一段第一个字符
-    return true;
-  }
-  return false;
-}
-
-// ===== 块级原子（mica_html_block 等）相邻空行删除（用户 #15/#3a）=====
-// 块级 atom（如 HTML 块）无法把光标放进/前后，PM 默认在「贴着块的空段落」里按删除键会 selectNodeBackward/
-// Forward 选中块、而不是删掉那个空行（用户反馈「块前后空行删不掉」）。这里专门处理「空段落正对着块」的两个方向：
-// 删掉空段落、并把块**选中**（NodeSelection）——既消掉空行，又满足 #4「让用户看清选中了哪个块」。
-function isBlockAtom(n: ProseNode | null | undefined): boolean {
-  // 块级 atom（含 mica_html_block）；图类是行内 atom，不在此列（它们走 image 那套）。
-  return !!n && n.isBlock && n.isAtom;
-}
-
-// Backspace：光标在空段落首、其前是块 atom → 删空段 + 选中前面那个块。
-function backspaceEmptyParaByBlockAtom(view: ProseEditorView): boolean {
-  const state = view.state;
-  const sel = state.selection;
-  if (!sel.empty) return false;
-  const $from = sel.$from;
-  if ($from.parent.type.name !== 'paragraph' || $from.parent.content.size !== 0) return false; // 须空段
-  const boundary = $from.before();
-  const prev = state.doc.resolve(boundary).nodeBefore;
-  if (!isBlockAtom(prev)) return false;
-  const blockPos = boundary - prev!.nodeSize;
-  let tr = state.tr.delete(boundary, $from.after());            // 删空段
-  try { tr = tr.setSelection(NodeSelection.create(tr.doc, blockPos)); } catch { /* ignore */ }
-  view.dispatch(tr.scrollIntoView());
-  return true;
-}
-
-// Delete：光标在空段落首、其后是块 atom → 删空段 + 选中后面那个块。删空段后块上移到 boundary 处。
-function deleteEmptyParaByBlockAtom(view: ProseEditorView): boolean {
-  const state = view.state;
-  const sel = state.selection;
-  if (!sel.empty) return false;
-  const $from = sel.$from;
-  if ($from.parent.type.name !== 'paragraph' || $from.parent.content.size !== 0) return false; // 须空段
-  const boundary = $from.before();
-  const next = state.doc.resolve($from.after()).nodeAfter;
-  if (!isBlockAtom(next)) return false;
-  let tr = state.tr.delete(boundary, $from.after());            // 删空段 → 块上移到 boundary
-  try { tr = tr.setSelection(NodeSelection.create(tr.doc, boundary)); } catch { /* ignore */ }
-  view.dispatch(tr.scrollIntoView());
-  return true;
-}
-
-// 选中图片（NodeSelection）按 Enter：在图**下方**新建空段并把光标落进去（默认 PM 是在图前断行、空行落到图上方，
-// 不符合「回车=在图后另起一行继续写」的直觉）。
-function enterOnSelectedImage(view: ProseEditorView): boolean {
-  const state = view.state;
-  const sel = state.selection;
-  if (!(sel instanceof NodeSelection) || sel.node.type.name !== 'image') return false;
-  const paragraph = state.schema.nodes.paragraph;
-  if (!paragraph) return false;
-  const after = state.doc.resolve(sel.from).after(); // 图所在段落之后
-  const tr = state.tr.insert(after, paragraph.create());
-  tr.setSelection(TextSelection.create(tr.doc, after + 1));
-  view.dispatch(tr.scrollIntoView());
-  return true;
-}
-
-// 退格到「图后文本行」的行首（光标在某非空文本段段首、上一段是独占图）：不要让 PM 把本段并进图段（会触发
-// 独占拆分、光标错跳到行末——bug 2 的真凶）。直接把光标干净地移到图后（图段末尾），再退一次由 handleImageDelete 删图。
-// 空段不拦（交回默认：空段+图原生合并 = 删掉空行，光标落图后，本就正常）。
-function backspaceAtStartAfterImage(view: ProseEditorView): boolean {
-  const state = view.state;
-  const sel = state.selection;
-  if (!sel.empty) return false;
-  const $from = sel.$from;
-  if ($from.parentOffset !== 0 || $from.nodeBefore) return false; // 须在段首
-  if ($from.parent.content.size === 0) return false;              // 空段交回默认
-  if (isImageLikeNode($from.parent.firstChild)) return false;     // 本段是图段（图前）→ 归 backspaceBeforeImage
-  const boundary = $from.before();
-  const prev = state.doc.resolve(boundary).nodeBefore;
-  if (!prev || prev.type.name !== 'paragraph') return false;
-  if (!(prev.childCount === 1 && isImageLikeNode(prev.firstChild))) return false; // 上一段须是独占图类
-  view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, boundary - 1)).scrollIntoView()); // 落到图后
-  return true;
-}
-
-// Del 到「图前文本行」的行尾（光标在某非空文本段段末、下一段是独占图）：对称于上——不让本段并进图段，
-// 把光标干净地移到图前（图段开头），再 Del 一次由 handleImageDelete 删图（bug 3：原来会错跳到图后）。
-function deleteAtEndBeforeImage(view: ProseEditorView): boolean {
-  const state = view.state;
-  const sel = state.selection;
-  if (!sel.empty) return false;
-  const $from = sel.$from;
-  if ($from.parentOffset !== $from.parent.content.size || $from.nodeAfter) return false; // 须在段末
-  if ($from.parent.content.size === 0) return false;               // 空段交回默认
-  if (isImageLikeNode($from.parent.lastChild)) return false;       // 本段末是图（图后）→ 归 deleteForwardAfterImage
-  const boundary = $from.after();
-  const next = state.doc.resolve(boundary).nodeAfter;
-  if (!next || next.type.name !== 'paragraph') return false;
-  if (!(next.childCount === 1 && isImageLikeNode(next.firstChild))) return false; // 下一段须是独占图类
-  view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, boundary + 1)).scrollIntoView()); // 落到图前
-  return true;
-}
-
-// 贴图竖线（光标可见）：光标紧贴图片（offset 0/1）时给图打 mica-caret-before/after，CSS 在图左/右缘画整高竖线。
-// 待删红框（mica-pending-delete）也用 ::after，激活时让位（返回 null）。
-const imageCaretPlugin = $prose(() =>
-  new Plugin({
-    props: {
-      decorations(state) {
-        const sel = state.selection;
-        if (!sel.empty) return null;
-        if (imageDeleteKey.getState(state)?.pos != null) return null;
-        const $pos = sel.$from;
-        const after = $pos.nodeAfter;
-        const before = $pos.nodeBefore;
-        // 图类（image / imageGroup）前/后画整高竖线：组也是行内 atom、占满整行，竖线落在容器左/右缘
-        // → 解决「容器前只有横向 gapCursor」（点 2）：现在是正常文本光标位 + 自绘竖向光标。
-        if (isImageLikeNode(after)) {
-          return DecorationSet.create(state.doc, [
-            Decoration.node($pos.pos, $pos.pos + after!.nodeSize, { class: 'mica-caret-before' }),
-          ]);
-        }
-        if (isImageLikeNode(before)) {
-          return DecorationSet.create(state.doc, [
-            Decoration.node($pos.pos - before!.nodeSize, $pos.pos, { class: 'mica-caret-after' }),
-          ]);
-        }
-        return null;
-      },
-    },
-  }),
-);
-
-// 点击图片本身 → 选中它（蓝框 NodeSelection）。图两侧的「绿/蓝空白区」点击落光标到图前/图后由 PM 原生处理
-// （图独占居中段、段落占满整行，点图左空白 → offset 0=图前，点图右空白 → offset 1=图后），无需自己接管。
-const imageClickPlugin = $prose(() =>
-  new Plugin({
-    props: {
-      handleClickOn: (view, _pos, node, nodePos, _event, direct) => {
-        // 点中独立图 → 选中它（蓝框 NodeSelection）。图片组（imageGroup）的点击由其 NodeView 自己接管（点图选图、
-        // 点空白选容器），不在这处理。
-        if (!direct || node.type.name !== 'image') return false;
-        view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, nodePos)));
-        return true;
-      },
-    },
-  }),
-);
-
-// 点「满宽图/图片组的右侧空白」→ 光标落到它之后（offset 1，容器右缘，imageCaretPlugin 画竖线），而非跳到下一行文字。
-// 为什么需要：独立图独占段是**居中**的（两侧有空白），点右空白 PM 原生就落 offset 1；但图片组满宽（width:100%）、
-// 两侧无空白，点其右缘外的编辑器留白时 PM 的命中测试会误判到「下一段开头」（用户反馈：点容器后区域光标跳下一行）。
-// 这里据点击坐标找「点击点垂直区间内、整个在点击点左侧」的图类节点，把光标矫正到它之后。满宽单图同理受益。
-const clickAfterImagePlugin = $prose(() =>
-  new Plugin({
-    props: {
-      handleClick: (view, _pos, event) => {
-        const e = event as MouseEvent;
-        let hit: number | null = null;
-        view.state.doc.descendants((node, pos) => {
-          if (!isImageLikeNode(node)) return true;
-          const dom = view.nodeDOM(pos) as HTMLElement | null;
-          if (!dom || typeof dom.getBoundingClientRect !== 'function') return false;
-          const r = dom.getBoundingClientRect();
-          // 点在该图/组的垂直区间内、且 x 落在其右缘之外（右侧空白）→ 命中。
-          if (e.clientY >= r.top && e.clientY <= r.bottom && e.clientX > r.right) {
-            hit = pos + node.nodeSize; // 落到节点之后（offset 1）
-          }
-          return false; // 图类是 atom，不再下钻
-        });
-        if (hit == null) return false;
-        view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, hit)).scrollIntoView());
-        return true;
-      },
-    },
-  }),
-);
-
-// 文档落点占位条：拖图到正文时，imageDrag 经 imageDropKey meta 给出落点 pos，这里渲染一个 widget decoration
-// （`.mica-image-drop-spacer`）插进文档流——自然把下方内容往下推、明确示意落点（反馈 3），且能落到任意嵌套深度
-// （列表项之间也行，反馈 7）。decoration 不改文档、不进历史，纯视觉。拖拽结束 imageDrag 会 setMeta(null) 清掉。
-const imageDropSpacerPlugin = $prose(() =>
-  new Plugin<number | null>({
-    key: imageDropKey,
-    state: {
-      init: () => null,
-      apply(tr, value) {
-        const m = tr.getMeta(imageDropKey) as number | null | undefined;
-        if (m !== undefined) return m;                          // 显式设/清
-        if (value == null) return value;
-        return tr.docChanged ? tr.mapping.map(value) : value;   // 跟随文档变化
-      },
-    },
-    props: {
-      decorations(state) {
-        const pos = imageDropKey.getState(state);
-        if (pos == null) return null;
-        const widget = Decoration.widget(pos, () => {
-          const el = document.createElement('div');
-          el.className = 'mica-image-drop-spacer';
-          return el;
-        }, { side: -1, key: 'mica-image-drop-spacer' });
-        return DecorationSet.create(state.doc, [widget]);
-      },
-    },
-  }),
-);
-
-// 注：容器（imageGroup）现在是**行内 atom**（活在段落里），「删容器前/后的空行」完全交给 PM 原生段落合并
-// （空段退格 → 并进容器所在段、光标落容器后；与单图同），故旧的 deleteEmptyLineAroundGroup 整块删除逻辑已不需要。
 
 // 「待删图片位置」插件状态（二次确认删除用）。pos = 节点位置（独立图 / 图片组容器）；
 // indices 仅图片组用：标某些子图待删（子图不是 PM 节点 → 经 NodeView 标红，见 imageDeletePlugin / imageGroup NodeView）；
@@ -1553,7 +2462,7 @@ const imageDropSpacerPlugin = $prose(() =>
 interface PendingDelete { pos: number | null; indices?: number[] | null }
 const imageDeleteKey = new PluginKey<PendingDelete>('mica-image-delete');
 
-// 二次确认删除：维护「待删图片位置」，CSS 据此画红框+半透明红覆盖（见 handleImageDelete）。
+// 组内子图的二次确认状态；整个单图/图册的确认已由 blockBoundary 统一管理。
 // 文档/选区一变就撤销待删（移开光标即取消）。
 const imageDeletePlugin = $prose(() =>
   new Plugin<PendingDelete>({
@@ -1597,32 +2506,10 @@ const imageDeletePlugin = $prose(() =>
   }),
 );
 
-// Ctrl+A（AllSelection）或拖选范围覆盖到图片时，给图加 mica-selected 描边——原子在原生 selection 下不一定
-// 高亮（contentEditable=false），故手动标记，让全选/范围选也能看到图被选中。空选区与 NodeSelection
-// 已分别由「无」与原生 ProseMirror-selectednode 处理，这里只补「范围选区完整包住图」的情形。
-const imageSelectionPlugin = $prose(() =>
-  new Plugin({
-    props: {
-      decorations(state) {
-        const sel = state.selection;
-        if (sel.empty || sel instanceof NodeSelection) return null;
-        const decos: Decoration[] = [];
-        state.doc.nodesBetween(sel.from, sel.to, (node, pos) => {
-          // 只标独立 image 节点（组内图是容器的 attrs、不是 PM 节点，不会被扫到）。
-          if (node.type.name === 'image' && pos >= sel.from && pos + node.nodeSize <= sel.to) {
-            decos.push(Decoration.node(pos, pos + node.nodeSize, { class: 'mica-selected' }));
-          }
-        });
-        return decos.length ? DecorationSet.create(state.doc, decos) : null;
-      },
-    },
-  }),
-);
-
 // 删「组内当前激活的那张图」：图片组是原子节点、子图存 attrs.images，删单图 = 从数组里抠掉该 index。
 // 删完**仍停在同级**：默认激活「顶上来的那张」（= 原位置 index，删的是末张则选新末张），让用户清楚删到哪了——
 // 而不是跳到「选中整个容器」（容器是更高一级、组内还有图却选容器不合理，用户反馈 2）。删光最后一张 → 整组由 cleanup 删。
-// 仅当有「激活的组内图」时生效；否则（容器整体被选中/光标贴容器）交回 handleImageDelete 删整组。
+// 仅当有「激活的组内图」时生效；否则交给 blockBoundary 删整个图册。
 function sameIndexSet(a: number[] | null | undefined, b: number[]): boolean {
   const sa = a ?? [];
   if (sa.length !== b.length) return false;
@@ -1636,7 +2523,7 @@ function deleteActiveGroupImage(view: ProseEditorView, event: KeyboardEvent): bo
   if (!sel) return false;
   // 二次确认（设置开启）：第一次只把选中的子图们标红待删（不动选区，故 selectionSet=false、待删不被自身清掉），
   // 第二次（同一组仍待删）才真删；切图/移光标会令 imageDeleteKey 因 selectionSet 清空 → 自动取消。
-  if (imageDeleteConfirm) {
+  if (galleryDeleteConfirm) {
     const pending = imageDeleteKey.getState(view.state);
     if (!(pending && pending.pos === sel.pos && sameIndexSet(pending.indices, sel.indices))) {
       view.dispatch(view.state.tr.setMeta(imageDeleteKey, { pos: sel.pos, indices: sel.indices }));
@@ -1665,52 +2552,10 @@ function arrowWithinGroup(view: ProseEditorView, dir: 1 | -1): boolean {
     view.dispatch(tr.scrollIntoView());
     return true;
   }
-  // 边界 → 退出到容器前/后的文本光标位
-  const exitPos = dir < 0 ? a.pos : a.pos + grp.nodeSize;
-  view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, exitPos)).scrollIntoView());
-  return true;
-}
-
-// 三种「删到图」的删除统一处理（解决行内图原生 Backspace 直接删原子、不走两步的问题）：
-//   ① 图后按退格（光标在图后、nodeBefore 是图）；② 图前按 Del（光标在图前、nodeAfter 是图）；③ 图被选中（NodeSelection）。
-// 关二次确认 → 直接删该图；开二次确认 → 第一次「选中 + 标红框」、第二次才删（移开光标即取消，见 imageDeletePlugin）。
-function imageTargetForDelete(state: EditorState, key: string): { pos: number; size: number } | null {
-  const sel = state.selection;
-  if (sel instanceof NodeSelection && isImageLikeNode(sel.node)) {
-    return { pos: sel.from, size: sel.node.nodeSize };
-  }
-  if (sel.empty) {
-    const $f = sel.$from;
-    if (key === 'Backspace' && isImageLikeNode($f.nodeBefore)) {
-      return { pos: $f.pos - $f.nodeBefore!.nodeSize, size: $f.nodeBefore!.nodeSize };
-    }
-    if (key === 'Delete' && isImageLikeNode($f.nodeAfter)) {
-      return { pos: $f.pos, size: $f.nodeAfter!.nodeSize };
-    }
-  }
-  return null;
-}
-
-function handleImageDelete(view: ProseEditorView, event: KeyboardEvent): boolean {
-  if (event.key !== 'Backspace' && event.key !== 'Delete') return false;
-  const { state } = view;
-  const target = imageTargetForDelete(state, event.key);
-  if (!target) return false;
-  if (!imageDeleteConfirm) {
-    view.dispatch(state.tr.delete(target.pos, target.pos + target.size).scrollIntoView());
-    return true;
-  }
-  // 二次确认：第一次选中该图 + 标红待删；第二次（已是同一张待删图）才真正删。
-  if (imageDeleteKey.getState(state)?.pos !== target.pos) {
-    view.dispatch(
-      state.tr
-        .setSelection(NodeSelection.create(state.doc, target.pos))
-        .setMeta(imageDeleteKey, { pos: target.pos })
-        .scrollIntoView(),
-    );
-    return true;
-  }
-  view.dispatch(state.tr.delete(target.pos, target.pos + target.size).setMeta(imageDeleteKey, { pos: null }).scrollIntoView());
+  // 边界 → 退出到容器前/后的统一块边界选区。
+  const edge = createBlockEdgeSelection(view.state.doc, a.pos, dir < 0 ? -1 : 1);
+  if (!edge) return false;
+  view.dispatch(view.state.tr.setSelection(edge).scrollIntoView());
   return true;
 }
 
@@ -1750,8 +2595,9 @@ const toggleTaskListCommand: Command = (state, dispatch) => {
   }
 
   // 不在列表里：先包无序列表，再把 list_item 标成任务项
-  if (!dispatch) return wrapInList(bulletList)(state);
-  return wrapInList(bulletList)(state, (tr) => {
+  const taskListAttrs = { spread: false };
+  if (!dispatch) return wrapInList(bulletList, taskListAttrs)(state);
+  return wrapInList(bulletList, taskListAttrs)(state, (tr) => {
     const sel = tr.selection;
     tr.doc.nodesBetween(sel.from, sel.to, (node, pos) => {
       if (node.type === listItem) tr.setNodeMarkup(pos, undefined, { ...node.attrs, checked: false });
@@ -1760,27 +2606,47 @@ const toggleTaskListCommand: Command = (state, dispatch) => {
   });
 };
 
-// 点击任务项左侧的复选框区域 → 切换 checked。复选框是 CSS 画的（见 editor.css），
-// 故这里靠点击坐标判断：只有点在 li 左侧约 1.5em 的勾选框区才切换，点正文不切换。
+// 任务框按「行首的一个字符」处理：光标位于正文开头时，退格只移除任务列表标记，
+// 当前段落、正文与换行都原地保留。直接 lift，避免先暴露成普通圆点列表。
+function backspaceRemoveTaskMarker(view: ProseEditorView): boolean {
+  const { selection } = view.state;
+  if (!(selection instanceof TextSelection) || !selection.empty) return false;
+  const $from = selection.$from;
+  if ($from.parent.type.name !== 'paragraph' || $from.parentOffset !== 0) return false;
+
+  for (let depth = $from.depth - 1; depth > 0; depth--) {
+    const item = $from.node(depth);
+    if (item.type.name !== 'list_item') continue;
+    if (item.attrs.checked == null) return false;
+    return liftListItem(item.type)(view.state, view.dispatch);
+  }
+  return false;
+}
+
+// 在 pointer down 阶段切换任务框：浏览器尚未进入双击选词流程，因此连续快速点击会被视为两次切换。
+// 复选框是 CSS 伪元素（见 editor.css）；命中范围与伪元素真实矩形一致，其余左侧留白交给块边缘光标。
 const taskCheckboxClickPlugin = $prose(() =>
   new Plugin({
     props: {
-      handleClickOn: (view, pos, _node, _nodePos, event) => {
-        const liEl = (event.target as HTMLElement)?.closest?.('li[data-item-type="task"]') as HTMLElement | null;
-        if (!liEl) return false;
-        const rect = liEl.getBoundingClientRect();
-        const em = parseFloat(getComputedStyle(liEl).fontSize) || 16;
-        if (event.clientX > rect.left + 1.5 * em) return false; // 点在内容区，不切换
-        const $pos = view.state.doc.resolve(pos);
-        for (let d = $pos.depth; d > 0; d--) {
-          const n = $pos.node(d);
-          if (n.type.name === 'list_item' && n.attrs.checked != null) {
-            const liPos = $pos.before(d);
-            view.dispatch(view.state.tr.setNodeMarkup(liPos, undefined, { ...n.attrs, checked: !n.attrs.checked }));
-            return true;
+      handleDOMEvents: {
+        mousedown: (view, event) => {
+          if (event.button !== 0) return false;
+          const liEl = (event.target as HTMLElement)?.closest?.('li[data-item-type="task"]') as HTMLElement | null;
+          if (!liEl) return false;
+          if (!isTaskCheckboxHit(event, liEl)) return false;
+          const pos = view.posAtDOM(liEl, 0);
+          const $pos = view.state.doc.resolve(pos);
+          for (let d = $pos.depth; d > 0; d--) {
+            const n = $pos.node(d);
+            if (n.type.name === 'list_item' && n.attrs.checked != null) {
+              const liPos = $pos.before(d);
+              event.preventDefault();
+              view.dispatch(view.state.tr.setNodeMarkup(liPos, undefined, { ...n.attrs, checked: !n.attrs.checked }));
+              return true;
+            }
           }
-        }
-        return false;
+          return false;
+        },
       },
     },
   }),
@@ -1846,8 +2712,8 @@ function scrollToAnchor(rawHref: string): boolean {
 }
 
 // 链接点击（对标 Typora / VS Code，用户 #11）：**单击 = 编辑**（不劫持，光标落进链接文本去改）；
-// **Ctrl/Cmd+单击 = 跳转/打开**——`#锚点` 在 web 内滚到目标，外链（http/https/mailto）转发宿主用系统默认
-// 浏览器打开（`host.openExternal`，宿主侧白名单校验 scheme）。这样既能改链接、又能跟随链接，互不打架。
+// **Ctrl/Cmd+单击 = 跳转/打开**——`#锚点` 在 web 内滚动，外链交系统默认程序，相对 `.md` 交宿主
+// 按当前标签目录解析并新开标签。这样既能改链接、又能跟随链接，互不打架。
 const linkClickPlugin = $prose(() =>
   new Plugin({
     props: {
@@ -1857,16 +2723,21 @@ const linkClickPlugin = $prose(() =>
         if (!href) return false;
         // 无修饰键：交回默认 → 光标落进链接文本，可直接编辑。
         if (!(event.ctrlKey || event.metaKey)) return false;
-        // Ctrl/Cmd+点击：页内锚点滚动，外链交宿主开浏览器。
-        if (href.startsWith('#')) return scrollToAnchor(href);
-        if (/^(https?:|mailto:):?/i.test(href)) { notify('host.openExternal', { url: href }); return true; }
-        return false;
+        // Ctrl/Cmd+点击：页内锚点滚动，外链交宿主开浏览器，其余相对目标交宿主按当前笔记解析。
+        return followEditorLink(href);
       },
     },
   }),
 );
 
-// 粘贴含 HTML 标签 / markdown 链接·图片语法的纯文本 → 走 markdown 解析管道（含 micaHtmlRemark）后插入，
+function followEditorLink(href: string): boolean {
+  if (href.startsWith('#')) return scrollToAnchor(href);
+  if (/^(?:https?|mailto):/i.test(href)) notify('host.openExternal', { url: href });
+  else notify('host.openLocalLink', { href });
+  return true;
+}
+
+// 粘贴含 HTML 标签 / markdown 链接·图片/块公式语法的纯文本 → 走 markdown 解析管道后插入，
 // 即时渲染，不再变成转义原码（对标 Typora）。否则放行给默认/clipboard（普通文本仍按字面插入）。
 // markdown 链接：`[文字](url)`（含 `[去章节](#锚点)`）/ 图片 `![](url)`——否则字面粘贴会被序列化加 `\[ \]( \)` 转义、不渲染（用户 #1）。
 const htmlPastePlugin = $prose((ctx) =>
@@ -1877,10 +2748,26 @@ const htmlPastePlugin = $prose((ctx) =>
         if (!text) return false;
         const hasTag = /<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?\/?>/.test(text);
         const hasMdLink = /!?\[[^\]\n]*\]\([^)\s]+\)/.test(text);
-        if (!hasTag && !hasMdLink) return false; // 没有标签也没有 md 链接 → 不接管
+        const hasMathBlock = /^\s*\$\$\s*\r?\n[\s\S]*\r?\n\s*\$\$\s*$/.test(text);
+        if (!hasTag && !hasMdLink && !hasMathBlock) return false;
         let parsed: ProseNode | null = null;
-        try { parsed = ctx.get(parserCtx)(text) as ProseNode; } catch { return false; }
+        try {
+          parsed = ctx.get(parserCtx)(normalizeDetailsMarkdownForParsing(text)) as ProseNode;
+        } catch { return false; }
         if (!parsed || !parsed.content.size) return false;
+        // “复制整个公式块”写入标准 $$ Markdown。粘贴时直接恢复 math_block；若目标是空任务项，
+        // insertBoundaryNode 会保留承载复选框的首段落，再把公式作为同一项的块内容。
+        const onlyMath = hasMathBlock && parsed.childCount === 1 && parsed.firstChild?.type.name === 'math_block';
+        if (onlyMath) {
+          const inserted = insertBoundaryNode(view.state, parsed.firstChild!);
+          let tr = inserted.tr;
+          const edge = createBlockEdgeSelection(tr.doc, inserted.nodePos, 1);
+          if (edge) {
+            tr = tr.setSelection(edge);
+          }
+          view.dispatch(tr.scrollIntoView());
+          return true;
+        }
         // 解析结果若是**单个段落**（如粘贴 `<sup>a</sup>`/`<u>x</u>` 这类纯行内 HTML）→ 取其行内内容
         // 按**行内**插入（Slice openStart/openEnd=1 → 并进当前段落），否则会多出一个块边界＝空行（用户 #3）。
         // 多块内容（多段/含块级）则保持整块 slice。
@@ -1888,156 +2775,168 @@ const htmlPastePlugin = $prose((ctx) =>
         const slice = onlyPara
           ? new Slice(Fragment.from(parsed.firstChild!), 1, 1) // 包住段落、两端各开 1 层＝正常行内复制的 slice，并进当前段落
           : parsed.slice(0, parsed.content.size);
-        view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView());
+        view.dispatch(view.state.tr.replaceSelection(slice).setMeta('uiEvent', 'paste').scrollIntoView());
         return true;
       },
     },
   }),
 );
 
-// 健壮的行内 HTML 即时渲染（用户 #1）：输入规则只在「键入闭合 `>` 那一刻」触发，但用户**编辑/内部复制**
-// 拼出完整标签（如复制两个 `<sup>` 再改后一个）时不会重新触发。这里用 appendTransaction 兜底——每次 doc
-// 变更后扫描光标所在文本块，把**完整且非空**的行内 HTML（`<tag>文字</tag>` / `<tag/>`）就地转成 atom，
-// 但跳过「光标正落在其内部」的那个（用户还在编辑、等改完或移出再转）。每次只转一个、靠后续轮次转完其余。
-const htmlAutoConvertPlugin = $prose(() =>
-  new Plugin({
-    appendTransaction: (trs, _old, newState) => {
-      if (!trs.some((tr) => tr.docChanged)) return null;
-      const sel = newState.selection;
-      const $from = sel.$from;
-      if (!$from.parent.isTextblock || !$from.parent.inlineContent) return null;
-      const type = newState.schema.nodes.mica_html_inline;
-      if (!type) return null;
-      const blockStart = $from.start();
-      // leafText 用 1 字符占位符（U+FFFC），保证已有原子节点不破坏「字符↔文档位置」对齐、也不会误配标签。
-      const text = newState.doc.textBetween(blockStart, $from.end(), '￼', '￼');
-      const re = /<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?>([^<>]+)<\/\1>|<([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?\/>/g;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(text))) {
-        const name = (m[1] || m[3] || '').toLowerCase();
-        if (name === 'img') continue;            // 图片走自己的管道
-        const from = blockStart + m.index;
-        const to = from + m[0].length;
-        // 成对标签：只在「光标还落在开标签/内容里」时跳过（用户还在编辑内容）；光标落到闭合标签内或之后
-        // （如刚给后一个标签补上 `/` 凑成 </tag>）则照常转——这样「补斜杠完成闭合」也即时渲染（用户 #4）。
-        // 自闭合（m[3]）无内容，直接转。
-        if (m[1]) {
-          const closeStart = to - (m[1].length + 3); // </tag> 的起点
-          if (sel.from < closeStart) continue;
-        }
-        return newState.tr.replaceWith(from, to, type.create({ value: m[0] }));
+function copyCodeBlockMarkdown(text: string): void {
+  const runs = text.match(/`+/g) ?? [];
+  const fence = '`'.repeat(Math.max(3, ...runs.map((run) => run.length + 1)));
+  let language = '';
+  const state = proseView?.state;
+  if (state) {
+    for (let depth = state.selection.$from.depth; depth >= 0; depth--) {
+      const node = state.selection.$from.node(depth);
+      if (node.type.name === 'code_block') {
+        language = String(node.attrs.language ?? node.attrs.lang ?? '').trim();
+        break;
       }
-      return null;
-    },
-  }),
-);
-
+    }
+  }
+  const body = text.endsWith('\n') ? text : `${text}\n`;
+  void writeEditorClipboard(`${fence}${language}\n${body}${fence}`).catch(error => console.warn('Code copy failed:', error));
+}
 async function buildMilkdown(initialMarkdown: string) {
   if (!wysiwygEl) return;
+  const inputRouter = createEditorInputRouter({
+    deleteActiveGroupImage,
+    splitDetailsSummary,
+    handleSelectionEnter,
+    handleCtrlEnter,
+    handleTableEnter: (view) => createPipeTableOnEnter(view) || (isInTable(view.state) && insertInlineHardbreak(view)),
+    exitTableBelow,
+    addTableRowBelow,
+    handleHeadingEnter,
+    liftEmptyListItemOnEnter,
+    handleBlockquoteEnter,
+    enterBeforeBoundaryListItem,
+    insertInlineHardbreak,
+    handleBlockBoundaryEnter,
+    backspaceRemoveTaskMarker,
+    liftEmptyListItemOnBackspace,
+    liftEmptyBlockquoteOnBackspace,
+    backspaceInCellToPrev,
+    handleBlockBoundaryBackspace,
+    headingBackspaceToParagraph: (view) => headingBackspaceToParagraph(view.state, view.dispatch),
+    handleBlockBoundaryDelete,
+    handleEscape,
+    handleTab: (view, shift) => {
+      if (isInTable(view.state)) return handleTableTab(view, shift);
+      // Tab 只保留结构语义：表格在上方导航单元格，列表在这里升降层级。
+      // 普通正文、标题、引用与块边缘统一只消费按键，不再写入任何 Tab 文本或节点。
+      if (listItemContextAt(view.state.selection.$from)) {
+        shift
+          ? outdentCurrentListItem(view)
+          : indentCurrentListItem(view);
+        return true;
+      }
+      return true;
+    },
+    arrowWithinGroup,
+    handleBlockBoundaryArrow,
+  });
+
   editorInstance = await Editor.make()
     .config((ctx) => {
       ctx.set(rootCtx, wysiwygEl!);
       ctx.set(defaultValueCtx, initialMarkdown);
-
-      const lc = ctx.get(listenerCtx);
-
-      lc.markdownUpdated((_, markdown) => {
-        computeAndSendStats(markdown);
-        tableToolbar?.onDocChanged(); // 撤销/重做/增删行列后刷新 reorder 把手位置
-        if (!currentRelPath) return;
-        const targetPath = currentRelPath;
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          notifyContentChange(targetPath, markdown);
-        }, debounceMs);
-      });
-
-      // Track selection only while the editor has focus, so a blur
-      // (e.g. clicking a native menu) doesn't overwrite it with a collapse.
-      lc.focus(() => { editorFocused = true; });
-      lc.blur(() => { editorFocused = false; });
-      lc.selectionUpdated((_, selection) => {
-        if (editorFocused) {
-          lastSelection = { from: selection.from, to: selection.to };
-        }
-        // 光标移动（点进/离开表格、表间切换）时让 reorder 把手跟随当前表（仅 reorder 开启时有效）。
-        // 传 selection（= tr.selection 当前真选区）进去——此刻 view.state 还没提交、读它会慢一拍（见 tableToolbar 注释）。
-        tableToolbar?.onSelectionChanged(selection);
-      });
+      // CommonMark/GFM 同时允许多种列表与分割线标记。列表统一写 `-`，分割线统一写 `---`；
+      // 解析仍接受 `***` / `___`，这里只控制快捷键生成及后续序列化的规范形式。
+      ctx.update(remarkStringifyOptionsCtx, (prev) => ({
+        ...prev,
+        bullet: '-' as const,
+        rule: '-' as const,
+      }));
 
       // 标题行首退格 → 正文：用 handleKeyDown 直接 prop 挂载（先于 state 插件，见命令注释）。
       ctx.update(editorViewOptionsCtx, (prev) => ({
         ...prev,
+        // 使用 ProseMirror 官方滚动钩子，把默认“刚好可见”改成底部两行舒适区。
+        handleScrollToSelection: (view) => sourceMode ? true : editorScrollPolicy.handleScrollToSelection(view),
         handleKeyDown: (view, event) => {
-          // 删「组内当前激活的那张图」——必须先于 handleImageDelete：点中组里某张图时 PM 选区是 NodeSelection(整个容器)，
-          // 若先跑 handleImageDelete 会把整组删掉。有激活子图时这里删单图、删光由 cleanup 收尾。
-          if (deleteActiveGroupImage(view, event)) return true;
-          // 图片/容器删除（二次确认仅设置开启时拦截；关闭直接删）。容器整体被选中（无激活子图）/ 光标贴容器 → 删整组。
-          if (handleImageDelete(view, event)) return true;
-          // 折叠标题里按 Enter → 跳到正文第一块（先于默认的「分裂段落」，避免在 summary 内换行/生成第二个 summary）。
-          if (event.key === 'Enter' && !event.shiftKey && enterInDetailsSummary(view)) return true;
-          // 选中图片按 Enter → 在图下方另起空行（而非默认的图上方）
-          if (event.key === 'Enter' && enterOnSelectedImage(view)) return true;
-          // 表格内任意单元格按 Shift+Enter → 直接跳出表格到下方第一行（Enter 不拦截，单元格内正常加段落）
-          if (event.key === 'Enter' && event.shiftKey && exitTableBelow(view)) return true;
-          if (event.key === 'Backspace') {
-            // 表格边界退格（对标 Typora，都先于图片/默认）：单元格内行首→跳上一格；表格下方行首→进末单元格；表格前空行→删空行
-            // 图前退格（删上一段末字/选上一图）/ 退到图后文本行首（移光标到图后、不合并）→ 标题→正文 → 跳进公式；都不命中交回默认
-            return (
-              backspaceInCellToPrev(view) ||
-              backspaceIntoTableEnd(view) ||
-              deleteEmptyParagraphBeforeTable(view) ||
-              backspaceEmptyParaByBlockAtom(view) ||
-              backspaceBeforeImage(view) ||
-              backspaceAtStartAfterImage(view) ||
-              headingBackspaceToParagraph(view.state, view.dispatch) ||
-              enterEmbedOnBackspace(view.state, view.dispatch)
-            );
-          }
-          // 图后前删（删下一段首字/选下一图）/ Del 到图前文本行尾（移光标到图前、不合并）/ 块前空行删除；都不命中交回默认
-          if (event.key === 'Delete') return deleteEmptyParaByBlockAtom(view) || deleteForwardAfterImage(view) || deleteAtEndBeforeImage(view);
-          // 方向键：先在图片组内同级移动（激活时←/→选相邻图、到边界退出），否则进入行内公式编辑（落正确一端）
-          if (event.key === 'ArrowRight') return arrowWithinGroup(view, 1) || enterEmbedOnArrow(view, 1);
-          if (event.key === 'ArrowLeft') return arrowWithinGroup(view, -1) || enterEmbedOnArrow(view, -1);
-          return false;
+          editorScrollPolicy.noteKeyDown(event);
+          return inputRouter(view, event);
         },
-        // 粘贴：先看是否有图片文件（落盘+插入），再处理 VS Code 代码缩进，其余交回 clipboard 插件。
+        // 粘贴：Mica 图册先按来源笔记导入目标资产；普通图片文件再落盘；随后处理 Windows 路径与代码。
         // 直接 view prop 的 handlePaste 先于所有插件执行，故能抢在 milkdown clipboard 之前接管。
-        handlePaste: (view, event) =>
-          handleImagePaste(view, event as ClipboardEvent) || handleCodePaste(view, event as ClipboardEvent),
+        handlePaste: (view, event, preProcessedSlice) => {
+          // 块左右竖光标是结构选区；粘贴前先物化成普通段落，后续所有既有粘贴管道即可保持单一语义。
+          if (handleRichAssetPaste(view, event as ClipboardEvent, preProcessedSlice) ||
+              handleMicaImagePaste(view, event as ClipboardEvent) ||
+              handleHtmlImagePaste(view, event as ClipboardEvent) ||
+              handleImagePaste(view, event as ClipboardEvent)) return true;
+          materializeBlockEdge(view);
+          return pasteWindowsPathLiterally(view, event as ClipboardEvent) ||
+            pasteStandaloneLink(view, event as ClipboardEvent) ||
+            pastePlainTextIntoTableCaret(view, event as ClipboardEvent) ||
+            handleCodePaste(view, event as ClipboardEvent) ||
+            (() => {
+              // 浏览器预解析纯文本只得到逐行段落；先识别 Markdown 结构再交给列表适配。
+              const data = event.clipboardData;
+              let slice = preProcessedSlice;
+              if (data && !data.getData('text/html')) {
+                try {
+                  const parsed = ctx.get(parserCtx)(normalizeDetailsMarkdownForParsing(data.getData('text/plain'))) as ProseNode | null;
+                  if (parsed) slice = new Slice(parsed.content, 0, 0);
+                } catch { /* 无法解析时保留浏览器提供的文本。 */ }
+              }
+              return pasteStructuredContentIntoEmptyList(view, slice);
+            })();
+        },
         // 复制：组内选中 1 张→单图、≥2 张→新容器（贴合「选一张就是普通图、选多张才成组」），见 transformGroupCopied。
         transformCopied: (slice, view) => transformGroupCopied(slice, view),
+        transformPastedHTML: transformPastedLinkHTML,
         // 粘贴进表格时归一化 slice：把含 table 的剪贴板内容抽成裸 table，让 prosemirror-tables 稳定铺单元格、
         // 不再嵌套整表（见 normalizeTablePasteSlice）。不在表内时原样返回。
         transformPasted: (slice, view) => normalizeTablePasteSlice(view, slice),
-        // 在「空区分符对」中间输入内容 → 转成行内代码/公式节点（修「先打两个反引号/$ 再往里填不渲染」）；
-        // 再看是否「贴图打字」→ 文字送到上/下一段（proactive 独占，英文无跳跃）。
-        // 直接 prop 先于 inputRules 插件执行；输入区分符本身时 return false，闭合输入规则照常生效（见函数注释）。
-        handleTextInput: (view, from, to, text) =>
-          fillEmptyEmbedPair(view, from, to, text) || typeBesideImageToNewLine(view, from, to, text),
+        // 行内代码/公式保留为真实文本；块边界打字先物化成真正的文本段落。
+        handleTextInput: handleBlockBoundaryTextInput,
         handleDOMEvents: {
+          beforeinput: (_view, event) => {
+            editorScrollPolicy.noteBeforeInput(event as InputEvent);
+            return false;
+          },
           // 剪切组内图：只剪选中的图（与复制一致），不剪整册。返回 true 时 PM 跳过内置 cut（不会再 deleteSelection 删整册）。
-          cut: (view, event) => handleGroupCut(view, event as ClipboardEvent),
-          // 拼音「直接出现在下一行」：组合刚开始、还没落字时就把光标移到目标文本位（上一段末尾/下一段开头/新空段），
-          // 让整个拼音组合在那进行 → 字母与汉字都显示在正确的行，不再先显示在图旁再跳。
-          // 万一某些输入法下重定位会打断组合，下面的 compositionend 兜底仍会把误入图段的字拆出去（退回旧行为）。
-          compositionstart: (view) => { relocateCaretBesideImageForComposition(view); return false; },
-          // 兜底：组合结束后补一次独占规范化（compositionstart 没拦住时把混进图段的字拆成独占段）。
+          cut: (view, event) => {
+            if (view.state.selection.empty) return false;
+            event.preventDefault();
+            runContextClipboard(view, 'cut');
+            return true;
+          },
+          // 单张本地图仍复制系统位图；整册/组内多选使用带来源笔记的结构化剪贴板，跨笔记时复制资产。
+          copy: (view, event) => {
+            if (view.state.selection.empty) return false;
+            event.preventDefault();
+            runContextClipboard(view, 'copy');
+            return true;
+          },
+          paste: (view, event) => {
+            if (!event.isTrusted) return false;
+            const data = (event as ClipboardEvent).clipboardData;
+            const selected = singleSelectedBoundaryBlock(view.state);
+            const imageSelected = ['image', 'imageGroup'].includes(selected?.node.type.name ?? '');
+            // WebView2 的浏览器剪贴板不会稳定公开 Windows 自定义格式。无 HTML 的文本粘贴先从宿主读取，
+            // 这样全选复制无需附带富文本，仍能带回本地图片。外部富文本、文件和 VS Code 格式继续走原入口。
+            const plainOnly = data?.types.length === 1 && data.types[0] === 'text/plain';
+            if (!imageSelected && !plainOnly) return false;
+            event.preventDefault();
+            void pasteEditorClipboard(view);
+            return true;
+          },
+          compositionstart: (view) => {
+            materializeBlockEdge(view);
+            beginInlineSourceComposition(view);
+            return false;
+          },
           compositionend: (view) => {
-            // setTimeout(0)：等 PM 把组合文本真正提交进文档后再规范化，避免与提交事务竞争。
-            setTimeout(() => {
-              if (!view.dom.isConnected) return; // 编辑器可能已销毁/重建
-              const tr = buildImageOwnLineTr(view.state);
-              if (tr) view.dispatch(tr.scrollIntoView());
-            }, 0);
+            endInlineSourceComposition(view);
             return false;
           },
         },
-        // 行内公式/行内代码的「输入即触发」交给官方输入规则：
-        //   · `$x$` 闭合 $ → plugin-math 的 mathInlineInputRule（已含在 math 插件里）转成公式节点；
-        //   · `$$ ` 行首 → mathBlockInputRule 转成公式块；
-        //   · `` `x` `` 闭合反引号 → commonmark 的 inlineCodeInputRule 转成行内代码标记。
-        // 故这里不再拦截开头的 `$`/反引号（旧做法会盖掉官方规则 → 单字符即触发、产生空节点、吞掉 ``` 围栏）。
+        // `$$ ` 行首仍由 plugin-math 的块级输入规则处理；行内定界符不再被输入规则吞掉。
       }));
 
       // 代码块（CodeMirror）配置：只覆盖 extensions/languages/图标文案，其余保留默认。
@@ -2046,71 +2945,104 @@ async function buildMilkdown(initialMarkdown: string) {
         ...prev,
         ...codeBlockIcons,
         extensions: buildCodeMirrorExtensions(showLineNumbers, () => proseView),
-        languages,
+        languages: codeLanguages,
         copyText: '复制',
-        searchPlaceholder: '搜索语言…',
+        onCopy: copyCodeBlockMarkdown,
+        searchPlaceholder: '搜索语言',
         noResultText: '无匹配语言',
       }));
     })
-    .use(commonmarkFiltered)     // commonmark 去掉 inlineCode 标记 + image（改用下面的自定义节点）
+    .use(commonmarkFiltered)     // commonmark 去掉真实源码 mark、image 与被替换的结构节点
+    .use($prose(ctx => createHeadingIdPlugin(ctx.get(headingIdGenerator.key))))
+    .use(micaBulletListSchema)
+    .use(micaOrderedListSchema)
+    .use($view(paragraphSchema.node, () => createWindowedBlockView))
+    .use($view(headingSchema.node, () => createWindowedBlockView))
+    .use($view(blockquoteSchema.node, () => createWindowedBlockView))
+    .use($view(micaBulletListSchema.node, () => createWindowedBlockView))
+    .use($view(micaOrderedListSchema.node, () => createWindowedBlockView))
+    .use(micaHardbreakSchema)
     .use(gfmNoTable)             // gfm 去掉表格（改用下面的 HTML 表格节点）
+    .use(micaTaskListItemSchema) // 覆盖 GFM list_item：空任务与任务中的代码/公式/图册稳定写回
+    .use(micaTightListRemark)    // 无序、有序、任务及嵌套列表统一不在列表项间插空行
+    .use(micaWhitespaceSchema)
     .use(micaBlankLineRemark)    // 空行保真：须最早注册，读 remark-parse 原始行号补空段；并挂序列化侧 join 定制
+    .use(inlineSourceRemark)     // 紧接原始解析树保存反斜杠转义；后续 remark 可能重建 text 节点并丢失源码位置
 
     .use(imageNode)              // 图片节点（混合序列化：普通图 ![]()、带样式图 <img>）
     .use($view(imageNode.node, () => createImageNodeView())) // 图片 NodeView：改样式原地更新、不重设 src（消除卡顿）
     .use(micaImageRemark)        // 把带样式 <img> HTML 还原成 image 节点
-    .use(imageGroupNode)         // 图片组容器节点（行内 atom，子图存 attrs.images；单行多图等高 inline-flex）
+    .use(imageGroupNode)         // 图册块节点（子图存 attrs.images，内部按行排列）
     .use($view(imageGroupNode.node, () => createImageGroupNodeView())) // 图片组 NodeView：自掌内部 DOM、每张子图一个 renderer
     .use(micaImageGroupRemark)   // 把 <div data-mica-gallery> HTML（包进 paragraph）还原成 imageGroup 行内节点
-    // HTML 表格：节点 + remark 变换（统一表格 mdast → mica_html_table）+ cell-selection/Tab 导航
+    // GFM 管道表与扩展 HTML 共用表格节点、整格选择和 Tab 导航。
     .use(micaTableSchema)
+    .use($view(micaTableSchema.node, () => createWindowedTableView))
     .use(micaTableRowSchema)
     .use(micaTableCellSchema)
     .use(micaTableHeaderSchema)
     .use(micaTableRemark)
     .use(tableProsePlugins)
-    // 通用 HTML（块级 + 行内）：注册在图片/表格/图册 remark 之后，只接管「剩余」的 html 节点。
+    // 通用 HTML：块级保留 NodeView；行内转为真实源码 mark。须在图片/表格/图册 remark 之后接管剩余 html。
     .use(htmlBlockNode)
     .use($view(htmlBlockNode.node, () => createHtmlBlockView()))
-    .use(htmlInlineNode)
-    .use($view(htmlInlineNode.node, () => createHtmlInlineView()))
     // 折叠块（<details>/<summary> 原生可编辑节点）：schema 须在 micaHtmlRemark 之前注册（remark 解析时要用到这俩节点类型）。
     .use(detailsSummaryNode)
     .use(detailsNode)
     .use($view(detailsNode.node, () => createDetailsView()))
     .use(micaHtmlRemark)
-    .use(math)                   // 含 mathInlineInputRule（$x$）/ mathBlockInputRule（$$ ）
-    .use(inlineCodeNode)         // 行内代码原子节点（替换标记）
-    .use($prose(() => inputRules({ rules: [inlineCodeInputRuleAtom, imageInputRule, htmlPairedInputRule, htmlSelfCloseInputRule, htmlBrInputRule, htmlCloseTagInputRule] }))) // `x`→行内代码、![]()→图片、<u>x</u>/<br>→行内 HTML、</→补全最近未闭合标签
-    // 行内公式 / 行内代码共用通用可编辑 nodeView（区分符由 nodeView 渲染、三态显露）
-    .use($view(mathInlineSchema.node, () => createInlineEmbedView({
-      nodeName: 'math_inline', rootClass: 'mica-math-inline', delimiter: '$',
-      renderValue: renderMathInline, renderPreview: renderMathPreview,
-    })))
-    .use($view(inlineCodeNode.node, () => createInlineEmbedView({
-      nodeName: 'inline_code', rootClass: 'mica-inline-code', delimiter: '`',
-      renderValue: (el, value) => { el.textContent = value; }, // 行内代码渲染态 = 纯文本（CSS 给等宽/底色）
-    })))
+    .use(mathNoInline)           // 保留 remark-math、块公式及 `$$ ` 输入规则，剔除官方行内 atom
+    // link 必须先注册，使它在 ProseMirror mark rank 中成为标签内容的外层；否则粗体/斜体/代码
+    // 会把同一个 <a> 拆成多段可点击 DOM，视觉上就像一个标签被切成几个链接。
+    .use(inlineLinkSourceMark)   // [label](url)：标签与目标边界均为真实文本，语义 mark 只负责链接外观与跳转
+    .use(inlineCodeSourceMark)   // `code`：区分符与内容均为真实文本
+    .use(inlineMathSourceMark)   // $math$：区分符与内容均为真实文本
+    .use(inlineHtmlSourceMark)   // <u>x</u>：完整标签源码均为真实文本，离开时仅由 decoration 渲染
+    .use(inlineFormatMarkerMark) // 粗体/斜体的真实定界符：受控 raw mdast 原样输出，避免嵌套 mark 栈改写边界
+    .use(inlineEscapeSourceMark) // CommonMark 反斜杠转义：反斜杠与字符均保留为真实文本，保存时原样写回
+    .use(inlineRawPunctuationMark) // 未参与格式边界的 * / _ 也按用户源码原样保存，不让通用 serializer 自动补转义
+    .use(inlineEmphasisSourceMark) // *emphasis* / _emphasis_：区分符与内容均为真实文本
+    .use(inlineStrongSourceMark) // **strong** / __strong__：区分符与内容均为真实文本
+    .use(inlineStrikethroughSourceMark) // ~~strikethrough~~：真实波浪号文本，删除任一边界即退回普通文本
+    .use(inlineSourcePlugin)     // 识别/规范 mark + 区分符显隐 + KaTeX 预览
+    .use($prose(() => createBlockWindowingPlugin())) // 长文档普通顶层块保留等高 NodeView，占位外的语义仍在 PM
+    .use(linkTitlePlugin)
+    .use($prose(() => inputRules({ rules: [imageInputRule, htmlOpenBlockInputRule, htmlBlockInputRule, htmlCloseTagInputRule] }))) // ![]()→图片；<p>→块并补 </p>；</→补全最近未闭合标签
+    .use(htmlBlockAutoConvertPlugin) // 标签补全一次写完 </tag> 时也立即把完整块 HTML 提升为语义块
     .use($view(mathBlockSchema.node, () => createMathBlockView())) // 块级公式 nodeView
     .use(codeBlockComponent)
+    .use($view(codeBlockSchema.node, () => windowCodeBlockView(
+      (...args) => codeBlockView.view(...args))))
+    .use(codeLanguagePicker)
+    .use($prose(() => createBlockBoundaryPlugin())) // 语义块统一为左右竖光标；旧 GapCursor 会在事务后迁移到该选区
+    .use($prose(() => createDocumentToolsPlugin()))
     .use($prose(() => gapCursor())) // 块（代码/公式）上下空隙可落光标、可在首行块前另起一行
     .use(taskCheckboxClickPlugin)   // 点击任务项复选框切换勾选
     .use(headingHintPlugin)         // 光标在标题行时左侧标 H1~H6（对标 Typora）
     .use(linkClickPlugin)           // 单击=编辑链接、Ctrl/Cmd+单击=跳锚点/系统浏览器开外链
-    .use(inlineEmbedRevealPlugin)   // 行内公式/代码：光标相邻显露区分符
-    .use(imageOwnLinePlugin)        // 图片：兜底独占（appendTransaction 把混进图段的内容拆成每图独占）
-    .use(imageCaretPlugin)          // 图片：贴图竖线（光标在图前/图后时自绘整高竖线）
-    .use(imageClickPlugin)          // 图片：绿/蓝点击（按横坐标落光标到图前/图后）
-    .use(clickAfterImagePlugin)     // 图片/组：点满宽图右侧空白 → 光标落其后（offset 1），不跳下一行
     .use(imageDeletePlugin)         // 图片：二次确认删除的红框待删状态
-    .use(imageSelectionPlugin)      // 图片：全选/范围选时给图描边（原生 selection 不高亮 atom）
     .use(imageGroupActivePlugin)    // 图片组：激活子图状态（node decoration 携 index，供 NodeView 高亮 + 方向键/删除/右键菜单定位）
-    .use(imageDropSpacerPlugin)     // 图片：拖图到正文时的落点占位条（widget decoration，把下方内容推开示意落点）
     .use(mathBlockAutoEditPlugin)   // `$$ ` 建出的空公式块自动打开编辑框
     .use(history)
-    .use(listener)
+    .use($prose(() => createDocumentEventsPlugin({
+      activity: () => { if (!sourceMode) recordNotebookActivity(); },
+      changed: () => {
+        if (sourceMode) return;
+        if (editorFocused && proseView?.state.selection.$from.parent.type.name === 'heading')
+          outlineFollowCaret = true;
+        tableToolbar?.onDocChanged();
+        scheduleOutlineRefresh();
+        scheduleRenderDerivations();
+      },
+      focus: focused => { editorFocused = focused; },
+      selection: selection => {
+        if (editorFocused) lastSelection = { from: selection.from, to: selection.to };
+        tableToolbar?.onSelectionChanged(selection);
+        if (editorFocused) outlineFollowCaret = true;
+        scheduleOutlineTracking();
+      },
+    })))
     .use(htmlPastePlugin)        // 粘贴含 HTML 标签的纯文本 → 解析渲染（须在 clipboard 前，先接管）
-    .use(htmlAutoConvertPlugin)  // 编辑/复制拼出的完整行内 HTML → appendTransaction 兜底转 atom（用户 #1）
     .use(clipboard)
     .use(trailing)
     .use(paragraphKeymap)
@@ -2118,11 +3050,11 @@ async function buildMilkdown(initialMarkdown: string) {
 
   // 缓存 ProseMirror view，供代码块 CM 扩展跨层使用（首行块退出新建行，见 codeSetup）
   try { proseView = editorInstance.ctx.get(editorViewCtx); } catch { proseView = null; }
-  // 开发期调试：把 view 挂到 window，方便在普通浏览器里读取/驱动选区（生产无害，仅多一个全局引用）。
-  // import.meta.env 在本项目 tsconfig 未引入 vite/client 类型，故手动收窄类型避免 tsc 报错。
-  if ((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV) {
-    (window as unknown as { __pmView: unknown }).__pmView = proseView;
-  }
+  setupDocumentTools({
+    view: () => proseView,
+    source: () => sourceMode ? sourceView : null,
+    document: () => currentRelPath ?? '',
+  });
 
   // 载入兜底：appendTransaction 插件不在「初始文档」上跑，故已有表格（从 .md 载入、含被表头 rowspan 盖住
   // 的二级表头行）需在此显式提升一次表头，三线表才会立刻正确（合并/插入等后续改动由插件维护）。
@@ -2136,39 +3068,338 @@ async function buildMilkdown(initialMarkdown: string) {
 
 export function setActiveNote(relPath: string) {
   currentRelPath = relPath;
+  setImageBaseDir(relPath);
 }
 
-// Debounced save while editing raw markdown in 源码模式（CodeMirror 文档变化回调）。
-function handleSourceChange(md: string) {
-  computeAndSendStats(md);
-  if (!currentRelPath) return;
+export function setEditorLoadPending(pending: boolean) {
+  editorLoadPending = pending;
+  setContextLoadPending(pending);
+  if (!pending) scheduleOutlineTracking();
+}
+
+let lastNotebookActivity = '';
+function recordNotebookActivity() {
+  if (!currentRelPath || !documentSession || editorLoadPending) return;
+  // 前沿通知避免“输入后立即撤销”丢记录；同一会话每秒最多一条，不携带正文。
+  const stamp = `${documentSession}:${Math.floor(Date.now() / 1000)}`;
+  if (lastNotebookActivity === stamp) return;
+  lastNotebookActivity = stamp;
+  notify('notebook.activity', { path: currentRelPath, session: documentSession });
+}
+
+function scheduleMarkdownSave(md: string) {
+  if (!currentRelPath || !documentSession || editorLoadPending) return;
   const targetPath = currentRelPath;
+  const session = documentSession;
+  const edit = trackSessionBody(md);
+  notify('note.changed', { relPath: targetPath, body: md, session, edit });
   if (debounceTimer) clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => notifyContentChange(targetPath, md), debounceMs);
+  if (documentSavePaused) { debounceTimer = null; return; }
+  debounceTimer = setTimeout(() => notifyContentChange(targetPath, md, session, edit), debounceMs);
+}
+
+// 普通正文输入直接更新同一 PM 文档和历史；仅缓存当前段的精确源码对应关系。
+let sourceTextAnchor: { doc: ProseNode; sourceStart: number; proseStart: number } | null = null;
+type SourceTextChange = { from: number; to: number; insert: string };
+function applyPlainSourceChange(view: ProseEditorView, serializer: (doc: ProseNode) => string,
+  previous: string, change: SourceTextChange | undefined, editOffset: number): boolean {
+  if (!change) return false;
+  // 结构/定界符改动继续由完整 parser 处理；不猜测它是否改变相邻块的语法。
+  const plain = /^[\p{L}\p{N}\p{M} \u3000，。！？、；：“”‘’.,!?;:'"()]*$/u;
+  if (!plain.test(change.insert) || !plain.test(previous.slice(change.from, change.to))) return false;
+  let pos: number;
+  const anchoredNode = sourceTextAnchor?.doc === view.state.doc
+    ? view.state.doc.nodeAt(sourceTextAnchor.proseStart - 1) : null;
+  if (sourceTextAnchor && anchoredNode && change.from >= sourceTextAnchor.sourceStart &&
+      change.to <= sourceTextAnchor.sourceStart + anchoredNode.content.size) {
+    pos = sourceTextAnchor.proseStart + change.from - sourceTextAnchor.sourceStart;
+    if (pos < 0 || pos > view.state.doc.content.size) return false;
+  } else {
+    const normalized = serializedDocument(view.state.doc, serializer);
+    const offset = mapOffsetToNormalizedMarkdown(previous, normalized, change.from);
+    const selection = selectionFromSourceOffset(view.state, serializer, offset, normalized.length);
+    const exact = sourceOffsetForProsePosition(view.state, serializer, selection.head);
+    if (!exact || exact.offset !== offset) return false;
+    pos = selection.head;
+  }
+  const $pos = view.state.doc.resolve(pos);
+  const parent = $pos.parent;
+  if (!['paragraph', 'heading'].includes(parent.type.name) || /\r/.test(parent.textContent) ||
+      parent.content.size !== parent.textContent.length) return false;
+  let nonText = false;
+  parent.forEach(child => { if (!child.isText) nonText = true; });
+  if (nonText) return false;
+  const sourceStart = change.from - $pos.parentOffset;
+  const proseStart = $pos.start();
+  const end = pos + change.to - change.from;
+  if (sourceStart < 0 || end > $pos.end() ||
+      previous.slice(sourceStart, sourceStart + parent.content.size) !== parent.textContent) return false;
+  const newText = parent.textContent.slice(0, $pos.parentOffset) + change.insert +
+    parent.textContent.slice($pos.parentOffset + change.to - change.from);
+  // 空白段会参与空行保真，交回完整解析，不能直接假设为空正文。
+  if (!newText.trim()) return false;
+  // 删除正文前缀可能暴露新的块语法（例如 a# 标题 -> # 标题），不能走行内更新。
+  if (newText.split('\n').some(line =>
+    /^\s*(?:#{1,6}\s|>|[-+*]\s|\d+[.)]\s|`|~|<|\$|\[)/.test(line) ||
+    /^ {4}/.test(line) || / {2}$/.test(line))) return false;
+  const previousDoc = view.state.doc;
+  const canonical = serializedDocument(previousDoc, serializer);
+  const canonicalChange = mapUnchangedSourceRange(previous, canonical, change.from, change.to);
+  const tr = view.state.tr.insertText(change.insert, pos, end)
+    .setMeta('mica.source.edit', true).setMeta('mica.source.plain', true);
+  if (!plain.test(newText)) {
+    const changed = tr.doc.nodeAt(proseStart - 1)!;
+    const normalized = normalizeSourceTextblock(changed);
+    if (!normalized.eq(changed)) tr.replaceWith(proseStart - 1, proseStart - 1 + changed.nodeSize, normalized);
+  }
+  const head = proseStart + editOffset - sourceStart;
+  if (head < proseStart || head > proseStart + newText.length) return false;
+  tr.setSelection(TextSelection.create(tr.doc, head));
+  (view.dispatch(tr));
+  if (canonicalChange) rememberSourceTextChange(previousDoc, view.state.doc, canonical,
+    canonical.slice(0, canonicalChange.from) + change.insert + canonical.slice(canonicalChange.to),
+    { ...canonicalChange, insert: change.insert }, serializer);
+  sourceTextAnchor = { doc: view.state.doc, sourceStart, proseStart };
+  return true;
+}
+
+// 源码阶段可能只改了一个含粗体/链接/公式的普通块（可含视觉换行）。先精确验证
+// 原块和边界，再只解析该块（普通段落可拆段，围栏代码须仍是单块）；跨块/无法往返仍完整解析。
+function applyLocalSourceBlockChange(
+  view: ProseEditorView,
+  parser: (markdown: string) => ProseNode,
+  serializer: (doc: ProseNode) => string,
+  previous: string,
+  markdown: string,
+  change?: SourceTextChange,
+): boolean {
+  if (!change ||
+      markdown !== previous.slice(0, change.from) + change.insert + previous.slice(change.to)) return false;
+  const canonical = serializedDocument(view.state.doc, serializer);
+  const mapped = mapUnchangedSourceRange(previous, canonical, change.from, change.to);
+  if (!mapped) return false;
+  const block = blockAtSource(view.state.doc, serializer, mapped.from);
+  if (!block || mapped.from < block.from || mapped.to > block.to) return false;
+  if (block.state.doc.childCount !== 1) {
+    let ordinary = true;
+    block.state.doc.forEach(child => {
+      if (!['paragraph', 'heading'].includes(child.type.name)) ordinary = false;
+    });
+    if (!ordinary) return false;
+  }
+  const node = view.state.doc.nodeAt(block.pos);
+  if (!node || !['paragraph', 'heading', 'code_block', 'table'].includes(node.type.name) ||
+      node !== block.state.doc.firstChild) return false;
+  const code = node.type.name === 'code_block';
+  const table = node.type.name === 'table';
+  // 会话保留原始 Markdown，图片等其他块的规范写法可能不同；不再要求全文相等。
+  // 但目标整个块必须位于顺序 diff 的同一未变区间，重复段落不能凭搜索命中。
+  const rawFrom = change.from - (mapped.from - block.from);
+  const rawTo = rawFrom + block.to - block.from;
+  const verified = mapUnchangedSourceRange(previous, canonical, rawFrom, rawTo);
+  if (!verified || verified.from !== block.from || verified.to !== block.to) return false;
+  const oldText = previous.slice(rawFrom, rawTo);
+  // 索引范围排除了首尾空白，单块 serializer 则带末尾换行，不能直接比较两者。
+  if (oldText !== block.text.trim() || (table ? !/^<table[\s>]/i.test(oldText) : code ? !/^(`{3,}|~{3,})/.test(oldText)
+    : /<|\[[^\]]+\](?!\()/u.test(oldText))) return false;
+  const nextText = oldText.slice(0, change.from - rawFrom) + change.insert +
+    oldText.slice(change.to - rawFrom);
+  if (!nextText.trim() || nextText !== nextText.trim() || /\r/.test(nextText) ||
+      (!code && !table && /<|\[[^\]]+\](?!\()/u.test(nextText))) return false;
+  let parsed: ProseNode;
+  try { parsed = parser(nextText); } catch { return false; }
+  const parsedNode = parsed.firstChild;
+  let ordinary = code || table ? parsed.childCount === 1 : true;
+  if (!code && !table) parsed.forEach(child => { if (!['paragraph', 'heading'].includes(child.type.name)) ordinary = false; });
+  if (!ordinary || !parsedNode || parsedNode.type !== node.type ||
+      serializedDocument(parsed, serializer).trim() !== nextText) return false;
+  // 局部 parser 看不到前一个块，必须保留原块与前文的空白边界。
+  const first = parsedNode.type.create({ ...parsedNode.attrs, micaWhitespace: node.attrs.micaWhitespace },
+    parsedNode.content, parsedNode.marks);
+  const replacement = parsed.content.replaceChild(0, first);
+  const previousDoc = view.state.doc;
+  const tr = view.state.tr.replaceWith(block.pos, block.end, replacement)
+    .setMeta('mica.source.edit', true);
+  view.dispatch(tr);
+  rememberSourceTextChange(previousDoc, view.state.doc, canonical,
+    canonical.slice(0, mapped.from) + change.insert + canonical.slice(mapped.to),
+    { ...mapped, insert: change.insert }, serializer, block);
+  return true;
+}
+
+// 输入热路径只保存原文；语义投影在显式需要时提交，禁止用空闲计时器再次阻塞下一次输入。
+let pendingSourceEdit: { previous: string; markdown: string; offset: number } | null = null;
+function handleSourceChange(md: string, editOffset: number, previous: string, change?: SourceTextChange) {
+    if (md !== previous) recordNotebookActivity();
+
+    if (sourceView?.hasFocus) outlineFollowCaret = true;
+    pendingSourceEdit = { previous: pendingSourceEdit?.previous ?? previous, markdown: md, offset: editOffset };
+    if (sourceViewportSession) {
+      sourceViewportSession.dirty = true;
+      sourceViewportSession.lastEditOffset = editOffset;
+    }
+    scheduleMarkdownSave(md);
+    refreshDocumentTools();
+
+}
+
+function commitPendingSource() {
+  if (sourceView) flushSourceComposition(sourceView);
+  const pending = pendingSourceEdit;
+  if (!pending) return;
+  if (pending.previous !== pending.markdown) {
+    if (proseView) proseView.dispatch(closeHistory(proseView.state.tr).setMeta('addToHistory', false));
+    let from = 0, to = pending.previous.length, end = pending.markdown.length;
+    while (from < to && from < end && pending.previous[from] === pending.markdown[from]) from++;
+    while (to > from && end > from && pending.previous[to - 1] === pending.markdown[end - 1]) { to--; end--; }
+    applySourceCheckpoint(pending.markdown, sourceView?.state.selection.main.head ?? pending.offset,
+      pending.previous, { from, to, insert: pending.markdown.slice(from, end) });
+  }
+  pendingSourceEdit = null;
+  if (proseView) proseView.dispatch(closeHistory(proseView.state.tr).setMeta('addToHistory', false));
+}
+
+function applySourceCheckpoint(md: string, editOffset: number, previous: string, change?: SourceTextChange) {
+
+  if (sourceMode && sourceViewportSession) {
+    sourceViewportSession.dirty = true;
+    sourceViewportSession.lastEditOffset = editOffset;
+  }
+  scheduleMarkdownSave(md);
+  if (!editorInstance) return;
+
+  editorInstance.action((ctx) => {
+    const view = ctx.get(editorViewCtx);
+    const parser = ctx.get(parserCtx);
+    const serializer = ctx.get(serializerCtx);
+    if ((applyPlainSourceChange(view, serializer, previous, change, editOffset))) {
+
+      return;
+    }
+    if ((applyLocalSourceBlockChange(view, parser, serializer,
+      previous, md, change))) {
+
+      return;
+    }
+
+    sourceTextAnchor = null;
+    let parsed: ProseNode;
+    try {
+      parsed = (parser(normalizeDetailsMarkdownForParsing(md)))  as ProseNode;
+    } catch (error) {
+      console.warn('Failed to parse source edit:', error);
+      throw error; // 原文仍留在源码缓冲区；失败不能显示旧 PM 正文冒充最新文档。
+    }
+    if (view.state.doc.eq(parsed)) { computeAndSendStats(md); return; }
+
+    // 仍用完整语法解析保证跨块正确性，但只提交实际差异，保留未变化节点、NodeView 与历史片段。
+    // 选区映射必须等 appendTransaction 完成后再基于真实 state 创建。
+    const previousDoc = view.state.doc;
+    const replaceTr = view.state.tr;
+    const start = view.state.doc.content.findDiffStart(parsed.content);
+    if (start != null) {
+      const end = view.state.doc.content.findDiffEnd(parsed.content)!;
+      const overlap = Math.max(0, start - Math.min(end.a, end.b));
+
+      replaceTr.replace(start, end.a + overlap, parsed.slice(start, end.b + overlap));
+    }
+    replaceTr.setDocAttribute('micaWhitespace', parsed.attrs.micaWhitespace)
+      .setMeta('mica.source.edit', true).setMeta('mica.source.full', true);
+    (view.dispatch(replaceTr));
+
+    reuseSourceBlockTexts(previousDoc, view.state.doc);
+    (reuseCheckpointSerialization(previousDoc, view.state.doc, serializer));
+    // 源码检查点不恢复隐藏 PM 光标；切回渲染时统一映射一次。
+
+  });
+  computeAndSendStats(md);
+
+}
+
+function runSourceHistory(command: typeof undo): boolean {
+  if (!sourceView || !proseView) return true;
+  flushSourceComposition(sourceView);
+  if (runLocalSourceHistory(sourceView, command === redo)) return true;
+  // 本阶段仍有另一方向的本地历史时，不越过阶段边界混用 PM 的撤销/重做。
+  if (hasLocalSourceHistory(sourceView)) return true;
+  commitPendingSource();
+  const before = getSourceDoc(sourceView);
+  const beforeOffset = sourceView.state.selection.main.head;
+  if (!command(proseView.state, proseView.dispatch)) return true;
+
+  let markdown = before;
+  editorInstance?.action((ctx) => {
+    markdown = ctx.get(serializerCtx)(proseView!.state.doc);
+  });
+  const offset = mapOffsetToNormalizedMarkdown(before, markdown, beforeOffset);
+  // 最小内容差异与光标恢复合并为一笔 CM 事务，避免整篇重建产生滚动跳跃。
+  setSourceDoc(sourceView, markdown, offset);
+  computeAndSendStats(markdown);
+  scheduleMarkdownSave(captureDocumentSession().body);
+  return true;
 }
 
 // Apply editor appearance + auto-save settings pushed from the host (editor.config).
 // Font/size/width are CSS variables read by editor.css; the debounce is plain state.
 export interface EditorConfig {
+  autoSelectionMenu?: boolean;
   fontFamily?: string;
   fontSize?: number;   // px
   lineWidth?: number;  // px (writing-canvas max-width)
   autoSaveMs?: number;
   showLineNumbers?: boolean; // 代码块行号
+  sourceLineNumberMode?: SourceLineNumberMode; // 源码行号，与代码块开关独立
   firstLineIndent?: boolean; // 段落首行缩进 2 字符
   imageDeleteConfirm?: boolean; // 删除图片是否二次确认（红框提醒）
+  galleryDeleteConfirm?: boolean;
+  blockDeleteConfirm?: {
+    codeBlock?: boolean;
+    mathBlock?: boolean;
+    table?: boolean;
+    htmlBlock?: boolean;
+    detailsBlock?: boolean;
+    horizontalRule?: boolean;
+  };
 }
 
 export function setEditorConfig(cfg: EditorConfig) {
+  if (typeof cfg.autoSelectionMenu === 'boolean') setAutomaticSelectionMenu(cfg.autoSelectionMenu);
   const root = document.documentElement;
+  const fontSize = typeof cfg.fontSize === 'number' ? `${cfg.fontSize}px` : null;
+  const lineWidth = typeof cfg.lineWidth === 'number' ? `${cfg.lineWidth}px` : null;
+  if ((cfg.fontFamily && root.style.getPropertyValue('--mica-font-body') !== cfg.fontFamily) ||
+      (fontSize && root.style.getPropertyValue('--mica-font-size') !== fontSize) ||
+      (lineWidth && root.style.getPropertyValue('--mica-editor-width') !== lineWidth) ||
+      (typeof cfg.firstLineIndent === 'boolean' &&
+        document.body.classList.contains('first-line-indent') !== cfg.firstLineIndent)) {
+    window.dispatchEvent(new Event('mica:block-window-disable'));
+  }
   if (cfg.fontFamily) root.style.setProperty('--mica-font-body', cfg.fontFamily);
   if (typeof cfg.fontSize === 'number') root.style.setProperty('--mica-font-size', `${cfg.fontSize}px`);
   if (typeof cfg.lineWidth === 'number') root.style.setProperty('--mica-editor-width', `${cfg.lineWidth}px`);
   if (typeof cfg.autoSaveMs === 'number' && cfg.autoSaveMs >= 0) debounceMs = cfg.autoSaveMs;
   // 首行缩进：纯 CSS（body 上挂类，editor.css 给段落 text-indent），无需重建编辑器。
   if (typeof cfg.firstLineIndent === 'boolean') document.body.classList.toggle('first-line-indent', cfg.firstLineIndent);
-  // 图片删除二次确认：纯运行时标志，被 handleImageDelete 读取，无需重建编辑器。
+  // 单图/图册整体的删除确认由 blockBoundary 读取，组内子图仍读取 galleryDeleteConfirm。
   if (typeof cfg.imageDeleteConfirm === 'boolean') imageDeleteConfirm = cfg.imageDeleteConfirm;
+  if (typeof cfg.galleryDeleteConfirm === 'boolean') galleryDeleteConfirm = cfg.galleryDeleteConfirm;
+  if (cfg.blockDeleteConfirm) {
+    const names: string[] = [];
+    if (imageDeleteConfirm) names.push('image');
+    if (galleryDeleteConfirm) names.push('imageGroup');
+    if (cfg.blockDeleteConfirm.codeBlock !== false) names.push('code_block');
+    if (cfg.blockDeleteConfirm.mathBlock !== false) names.push('math_block');
+    if (cfg.blockDeleteConfirm.table !== false) names.push('table');
+    if (cfg.blockDeleteConfirm.htmlBlock !== false) names.push('mica_html_block');
+    if (cfg.blockDeleteConfirm.detailsBlock !== false) names.push('mica_details');
+    if (cfg.blockDeleteConfirm.horizontalRule !== false) names.push('hr');
+    setBlockDeleteConfirmTypes(names);
+  }
+  if ((cfg.sourceLineNumberMode === 'sparse' || cfg.sourceLineNumberMode === 'all') &&
+      cfg.sourceLineNumberMode !== sourceLineNumberMode) {
+    sourceLineNumberMode = cfg.sourceLineNumberMode;
+    if (sourceView) setSourceLineNumberMode(sourceView, sourceLineNumberMode);
+  }
   // 行号开关变了：CodeMirror 实例不随配置热重建，故重建编辑器（用当前文档）让代码块按新设置重渲染。
   if (typeof cfg.showLineNumbers === 'boolean' && cfg.showLineNumbers !== showLineNumbers) {
     showLineNumbers = cfg.showLineNumbers;
@@ -2182,6 +3413,7 @@ export function setEditorConfig(cfg: EditorConfig) {
 // 缩放（CSS zoom）变化后重新摆放 reorder 把手：把手在 zoom 外的浮层上，锚点随 zoom 变须重算。由 main.ts applyZoom 调。
 export function repositionTableToolbar() {
   tableToolbar?.reposition();
+  refreshBlockBoundaryVisuals();
 }
 
 export function isSourceMode() {
@@ -2192,234 +3424,1044 @@ export function isSourceMode() {
 // (which owns the menu checkbox), so this just makes the view match `enabled`.
 // 整篇文档的滚动容器（与 main.ts 一致）：源码 CodeMirror 与 WYSIWYG 一样不自带内部滚动、
 // 统一由页面(body)滚动，故两模式共用这一个滚动容器。
-const docScroller = () => document.scrollingElement ?? document.documentElement;
-
-// ===== 两模式光标 / 滚动同步（对标 Typora）=====
-// 思路：用一个「哨兵字符」做 PM 文档位置 ↔ markdown 偏移的精确映射（借真实序列化/解析器，
-// 不自造 source-map）。再记下切换前光标在视口中的 Y，切换后把光标滚回同一 Y——这样图片/表格
-// 高度差也不影响（只关心光标本身的位置）。映射失败时退化为「按偏移比例滚动」。
+// ===== 两模式光标与视口同步 =====
+// 选区书签只负责编辑位置；视口书签记录“视口顶边对应的源码偏移 + 它的屏幕 Y”。二者分离后，
+// 图册/表格等大块在源码与渲染模式高度差很多时，也不会拿光标 Y 或滚动比例硬套整页。
 const CURSOR_SENTINEL = ''; // 私有区单字符：几乎不会出现在正文、也不易破坏 markdown 标记
 
-// WYSIWYG → 序列化为 markdown，并算出当前光标对应的 markdown 偏移 + 光标视口 Y。
-function serializeWithCursor(): { md: string; offset: number; anchorY: number | null; ok: boolean } {
-  const result = { md: '', offset: 0, anchorY: null as number | null, ok: false };
-  if (!editorInstance) return result;
-  editorInstance.action((ctx) => {
-    const view = ctx.get(editorViewCtx);
-    const serializer = ctx.get(serializerCtx);
-    result.md = serializer(view.state.doc); // 干净 md（不含哨兵）
-    try {
-      const from = view.state.selection.head;
-      const coords = view.coordsAtPos(from);
-      // 在光标处插入哨兵（仅构 tr、不 dispatch），序列化后哨兵的下标即光标在干净 md 中的偏移
-      // （哨兵之前的内容与干净 md 完全一致）。
-      const withMark = serializer(view.state.tr.insertText(CURSOR_SENTINEL, from).doc);
-      const idx = withMark.indexOf(CURSOR_SENTINEL);
-      if (idx >= 0) { result.offset = idx; result.anchorY = coords ? coords.top : null; result.ok = true; }
-    } catch { /* 光标在原子节点等不可插文本处：退化为无光标映射 */ }
-  });
-  return result;
-}
+/**
+ * 临时插入哨兵可能改变空段落、列表续行等节点的 Markdown 排版。哨兵删除后的临时文本
+ * 若与干净序列化结果不同，就按共同前后缀把临时位置压回干净文本的差异区，而不是把
+ * 临时绝对下标误用到下一列表项。普通文本中两份结果相同，直接保持原偏移。
+ */
+function mapTemporaryMarkerOffset(marked: string, clean: string, markerOffset: number): number {
+  const withoutMarker = marked.slice(0, markerOffset) + marked.slice(markerOffset + CURSOR_SENTINEL.length);
+  if (withoutMarker === clean) return Math.max(0, Math.min(markerOffset, clean.length));
 
-// 把 markdown 偏移挪到「本行前导标记之后」，避免哨兵插在行首标记里（如 `## `/`> `/`- `）破坏块结构。
-function safeSourceOffset(md: string, offset: number): number {
-  let o = Math.max(0, Math.min(offset, md.length));
-  const lineStart = md.lastIndexOf('\n', o - 1) + 1;
-  const line = md.slice(lineStart);
-  const m = line.match(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)?/);
-  const minPos = lineStart + (m ? m[0].length : 0);
-  o = Math.max(o, minPos);
-  // 别让哨兵落进某个 `<...>` 标签内部（会被解析进原子节点的 value 串、定位失准）：
-  // 若 o 之前有未闭合的 `<`（其 `>` 在 o 之后），把 o 推到该 `>` 之后。
-  const lt = md.lastIndexOf('<', o - 1);
-  if (lt >= 0) {
-    const gt = md.indexOf('>', lt);
-    if (gt >= o) o = gt + 1;
+  let prefix = 0;
+  while (
+    prefix < withoutMarker.length &&
+    prefix < clean.length &&
+    withoutMarker[prefix] === clean[prefix]
+  ) prefix++;
+
+  let suffix = 0;
+  while (
+    suffix < withoutMarker.length - prefix &&
+    suffix < clean.length - prefix &&
+    withoutMarker[withoutMarker.length - 1 - suffix] === clean[clean.length - 1 - suffix]
+  ) suffix++;
+
+  if (markerOffset <= prefix) return markerOffset;
+  if (markerOffset >= withoutMarker.length - suffix) {
+    return clean.length - (withoutMarker.length - markerOffset);
   }
-  return Math.min(o, md.length);
+
+  const temporaryMiddle = Math.max(1, withoutMarker.length - prefix - suffix);
+  const cleanMiddle = Math.max(0, clean.length - prefix - suffix);
+  const ratio = (markerOffset - prefix) / temporaryMiddle;
+  return prefix + Math.round(ratio * cleanMiddle);
 }
 
-// 在 PM 文档里扫描所有哨兵（文本节点 + 原子节点的 value 属性），返回首个文本哨兵位置（供定位光标）。
-// **承重坑**：哨兵按 markdown 偏移插入时可能落进原子节点（图片/表格/HTML 块行内）的序列化串里，
-// 解析后变成 `node.attrs.value` 的一部分——光删文本节点的会漏掉它、致其被永久焊进正文渲染成 `□`。
-// 故这里**连原子 value 一起剥**，保证零残留（已损坏的笔记下次切源码即自愈）。
-interface SentinelScan {
-  textHits: number[];                                  // 文本节点里哨兵的文档位置（升序）
-  attrHits: { pos: number; node: ProseNode }[];        // value 属性含哨兵的原子节点
-}
-function scanSentinels(doc: ProseNode): SentinelScan {
-  const textHits: number[] = [];
-  const attrHits: { pos: number; node: ProseNode }[] = [];
-  doc.descendants((node, pos) => {
-    if (node.isText && node.text && node.text.includes(CURSOR_SENTINEL)) {
-      let i = node.text.indexOf(CURSOR_SENTINEL);
-      while (i >= 0) { textHits.push(pos + i); i = node.text.indexOf(CURSOR_SENTINEL, i + 1); }
-    } else if (typeof node.attrs?.value === 'string' && (node.attrs.value as string).includes(CURSOR_SENTINEL)) {
-      attrHits.push({ pos, node });
+function sourceOffsetForProsePosition(
+  state: EditorState,
+  serializer: (doc: ProseNode) => string,
+  pos: number,
+  localOnly = false,
+): { offset: number; prosePos: number } | null {
+  if (!localOnly) {
+    const block = blockAtProse(state.doc, serializer, pos);
+    if (block && pos === block.pos) return { offset: block.from, prosePos: pos };
+    if (block && pos === block.end) return { offset: block.to, prosePos: pos };
+    if (block && block.state.doc.content.size < state.doc.content.size) {
+      const local = sourceOffsetForProsePosition(block.state, serializer, pos - block.pos, true);
+      if (local) return { offset: block.from + local.offset - block.leading, prosePos: block.pos + local.prosePos };
     }
-    return true;
-  });
-  return { textHits, attrHits };
-}
-
-// 某文档位置若落在「原子节点」内部（如行内代码 inline_code 把文本存成 content、行内公式等），返回该原子**之后**的位置；
-// 否则返回 null。用于源码↔渲染光标定位：原子内部放不进真光标，哨兵落里面时光标须落到原子之后（用户 #2 行内代码）。
-function enclosingAtomAfter(doc: ProseNode, pos: number): number | null {
-  const $p = doc.resolve(Math.min(Math.max(pos, 0), doc.content.size));
-  for (let d = $p.depth; d > 0; d--) {
-    if ($p.node(d).isAtom) return $p.after(d);
+  }
+  const clean = (serializedDocument(state.doc, serializer)) ;
+  const bounded = Math.max(0, Math.min(pos, state.doc.content.size));
+  const positions: number[] = [bounded];
+  for (const bias of [1, -1] as const) {
+    try {
+      const found = Selection.findFrom(state.doc.resolve(bounded), bias, true);
+      if (found) positions.push(found.head);
+    } catch { /* 尝试下一个候选 */ }
+  }
+  for (const prosePos of [...new Set(positions)]) {
+    try {
+      const marked = (serializer(state.tr.insertText(CURSOR_SENTINEL, prosePos).doc)) ;
+      const offset = marked.indexOf(CURSOR_SENTINEL);
+      if (offset >= 0) return {
+        offset: mapTemporaryMarkerOffset(marked, clean, offset),
+        prosePos,
+      };
+    } catch { /* 原子边界不可插文本时尝试相邻文本位 */ }
   }
   return null;
 }
 
-// 显示源码模式：首次进入时创建 CodeMirror，之后复用同实例（切文件时 setSourceDoc 换内容）。
+function sourceOffsetForBlockEdge(
+  state: EditorState,
+  serializer: (doc: ProseNode) => string,
+  selection: BlockEdgeSelection,
+): { offset: number; prosePos: number } | null {
+  // 顶层语义块边缘已有逐字验证的源码边界，无需向整篇插入临时标记。
+  const blocks = sourceBlocks(state.doc, serializer);
+  const block = blocks?.find(item => selection.side < 0
+    ? item.pos === selection.head : item.end === selection.head);
+  if (block) return { offset: selection.side < 0 ? block.from : block.to, prosePos: selection.head };
+  const paragraph = state.schema.nodes.paragraph;
+  if (!paragraph) return null;
+  try {
+    const clean = (serializedDocument(state.doc, serializer)) ;
+    const marker = paragraph.create(null, state.schema.text(CURSOR_SENTINEL));
+    const marked = (serializer(state.tr.insert(selection.head, marker).doc)) ;
+    const offset = marked.indexOf(CURSOR_SENTINEL);
+    if (offset < 0) return null;
+    let edgeOffset = mapTemporaryMarkerOffset(marked, clean, offset);
+    // 块边缘是“块代码本身”的边缘，不是 Markdown 为相邻块插入的空行或下一列表项。
+    // 块前跳过分隔空白到首个源码字符；块后反向越过分隔空白，停在末个源码字符之后。
+    if (selection.side < 0) {
+      while (edgeOffset < clean.length && /\s/.test(clean[edgeOffset])) edgeOffset++;
+    } else {
+      while (edgeOffset > 0 && /\s/.test(clean[edgeOffset - 1])) edgeOffset--;
+    }
+    return { offset: edgeOffset, prosePos: selection.head };
+  } catch {
+    return null;
+  }
+}
+
+// WYSIWYG → Markdown：只采集光标书签，不采集视口位置。
+function serializeWithCursor(): { md: string; offset: number; ok: boolean } {
+
+  const result = { md: '', offset: 0, ok: false };
+  if (!editorInstance) return result;
+  editorInstance.action((ctx) => {
+    const view = ctx.get(editorViewCtx);
+    const serializer = ctx.get(serializerCtx);
+    const knownBody = view.state.doc === lastSnapshotDoc
+      ? lastSnapshotBody
+      : originalSessionDoc && view.state.doc.eq(originalSessionDoc)
+        ? originalSessionBody
+        : null;
+    if (view.state.doc.content.size >= 100_000 && knownBody != null) {
+      // 直接复用会话正文，光标仍用逐块验证的映射。PM 节点长度和 Markdown 长度
+      // 不成比例，按全文比例猜偏移会让源码光标落到别的章节，后续编辑也会写错位置。
+      result.md = knownBody;
+      const selection = view.state.selection;
+      const cursor = selection instanceof BlockEdgeSelection
+        ? sourceOffsetForBlockEdge(view.state, serializer, selection)
+        : sourceOffsetForProsePosition(view.state, serializer, selection.head);
+      if (cursor) {
+        const normalized = serializedDocument(view.state.doc, serializer);
+        result.offset = normalized === knownBody
+          ? cursor.offset : mapSourceOffset(normalized, knownBody, cursor.offset);
+        result.ok = true;
+        return;
+      }
+    }
+    const blockEdge = view.state.selection instanceof BlockEdgeSelection
+      ? view.state.selection
+      : null;
+    if (blockEdge) {
+      result.md = (serializedDocument(view.state.doc, serializer)) ;
+      const cursor = sourceOffsetForBlockEdge(view.state, serializer, blockEdge);
+      if (cursor) {
+        result.offset = cursor.offset;
+        result.ok = true;
+      }
+      if (result.ok) return;
+    }
+    const mathCursor = getActiveMathBlockCursor(view);
+    if (mathCursor) {
+      const node = view.state.doc.nodeAt(mathCursor.pos);
+      if (node?.type.name === 'math_block') {
+        const value = mathCursor.value;
+        const offset = Math.max(0, Math.min(mathCursor.offset, value.length));
+        const cleanDoc = view.state.tr.setNodeMarkup(mathCursor.pos, undefined, {
+          ...node.attrs,
+          value,
+        }).doc;
+        const markedDoc = view.state.tr.setNodeMarkup(mathCursor.pos, undefined, {
+          ...node.attrs,
+          value: `${value.slice(0, offset)}${CURSOR_SENTINEL}${value.slice(offset)}`,
+        }).doc;
+        result.md = (serializer(cleanDoc)) ;
+        const sourceOffset = (serializer(markedDoc)) .indexOf(CURSOR_SENTINEL);
+        if (sourceOffset >= 0) {
+          result.offset = sourceOffset;
+          result.ok = true;
+        }
+        return;
+      }
+    }
+    result.md = (serializedDocument(view.state.doc, serializer)) ; // 干净 md（不含哨兵）
+    const cursor = sourceOffsetForProsePosition(view.state, serializer, view.state.selection.head);
+    if (cursor) { result.offset = cursor.offset; result.ok = true; }
+  });
+  return result;
+
+}
+
+function rectFromCoordinates(coords: { left: number; right: number; top: number; bottom: number } | null): DOMRect | null {
+  if (!coords) return null;
+  return new DOMRect(
+    coords.left,
+    coords.top,
+    Math.max(1, coords.right - coords.left),
+    Math.max(1, coords.bottom - coords.top),
+  );
+}
+
+/** 阅读锚点放在视口上部，而不是光标或容易被半行裁切影响的最顶部。 */
+function viewportFocusY(): number {
+  const edge = 12;
+  return Math.max(edge + 1, Math.min(window.innerHeight - edge - 1, window.innerHeight * 0.3));
+}
+
+// 两种模式的行高和块高不同。切换时取视口上缘附近的内容，避免以 30% 阅读线
+// 对齐后，把源码顶部标题挤到渲染视口之外。
+function modeSwitchFocusY(): number {
+  return Math.max(24, Math.min(96, window.innerHeight * 0.12));
+}
+
+function pointRectAtY(rect: DOMRect, y: number): DOMRect {
+  return new DOMRect(rect.left, y, Math.max(1, rect.width), 1);
+}
+
+function topLevelNodePosAt(view: ProseEditorView, element: Element, fallbackPos: number): number | null {
+  let pos = fallbackPos;
+  try { pos = view.posAtDOM(element, 0, -1); } catch { /* 使用命中位置 */ }
+  const bounded = Math.max(0, Math.min(pos, view.state.doc.content.size));
+  try {
+    const $pos = view.state.doc.resolve(bounded);
+    if ($pos.depth > 0) return $pos.before(1);
+    if ($pos.nodeAfter) return bounded;
+    if ($pos.nodeBefore) return bounded - $pos.nodeBefore.nodeSize;
+  } catch { /* 无顶层节点 */ }
+  return null;
+}
+
+function proseSelectionRect(view: ProseEditorView, selection: Selection, alignTopLevel: boolean): DOMRect | null {
+  if (selection instanceof BlockEdgeSelection) return blockEdgeAnchorRect(view, selection);
+  if (selection instanceof NodeSelection) {
+    const dom = view.nodeDOM(selection.from);
+    if (dom instanceof HTMLElement) return dom.getBoundingClientRect();
+  }
+  // 普通文本锚点保留到具体软换行位置；NodeSelection/gap 边界（图册、表格等）才按整个顶层块对齐。
+  if (alignTopLevel && !(selection instanceof TextSelection) && selection.$head.depth > 0) {
+    try {
+      const pos = selection.$head.before(1);
+      const dom = view.nodeDOM(pos);
+      if (dom instanceof HTMLElement) return dom.getBoundingClientRect();
+    } catch { /* 退回精确选区坐标 */ }
+  }
+  try { return rectFromCoordinates(view.coordsAtPos(selection.head, 1)); } catch { return null; }
+}
+
+function captureProseViewport(
+  view: ProseEditorView,
+  serializer: (doc: ProseNode) => string,
+  knownMarkdown?: string,
+  focusY = viewportFocusY(),
+): ViewportBookmark | null {
+
+  const edge = 12;
+  const viewportBottom = window.innerHeight - edge;
+  const lineHeight = Number.parseFloat(getComputedStyle(view.dom).lineHeight) || 27;
+
+  // 模式切换始终跟随用户正在看的视口；光标书签由另一条路径独立恢复，绝不能抢视口。
+  if (view.state.doc.content.size >= 100_000 && knownMarkdown != null) {
+    // 长文档用坐标直接命中视口，不量全部顶层 DOM。源码偏移必须通过已验证的
+    // 顶层块索引映射；PM 位置与 Markdown 字节比例不同，按比例会跨过数个章节。
+    const rect = view.dom.getBoundingClientRect();
+    const left = Math.max(rect.left + 2, Math.min(rect.right - 2, window.innerWidth / 2));
+    const hit = view.posAtCoords({ left, top: focusY });
+    const pos = hit?.pos ?? view.state.selection.head;
+    const cursor = sourceOffsetForProsePosition(view.state, serializer, pos);
+    if (!cursor) return null;
+    const normalized = serializedDocument(view.state.doc, serializer);
+    const offset = normalized === knownMarkdown
+      ? cursor.offset : mapSourceOffset(normalized, knownMarkdown, cursor.offset);
+    const cursorRect = rectFromCoordinates(view.coordsAtPos(cursor.prosePos, 1));
+    const $pos = view.state.doc.resolve(Math.max(0, Math.min(pos, view.state.doc.content.size)));
+    if ($pos.depth > 0) {
+      const topLevelPos = $pos.before(1);
+      const topNode = view.state.doc.nodeAt(topLevelPos);
+      const atomicMedia = topNode?.type.name === 'imageGroup' ||
+        topNode?.type.name === 'math_block' || topNode?.type.name === 'code_block' ||
+        topNode?.type.name === 'mica_html_block' || topNode?.type.name === 'mica_html_table' ||
+        topNode?.firstChild?.type.name === 'image';
+      const dom = view.nodeDOM(topLevelPos);
+      if (atomicMedia && dom instanceof HTMLElement) {
+        const blockRect = dom.getBoundingClientRect();
+        if (blockRect.height > lineHeight * 2) return {
+          offset,
+          top: focusY,
+          prosePos: topLevelPos,
+          blockProgress: Math.max(0, Math.min(1, (focusY - blockRect.top) / blockRect.height)),
+        };
+      }
+    }
+    return { offset, top: cursorRect?.top ?? focusY, prosePos: cursor.prosePos };
+  }
+  const candidates = Array.from(view.dom.children)
+    .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+    .filter(({ rect }) => rect.bottom > edge && rect.top < viewportBottom)
+    .sort((a, b) => {
+      const distance = (rect: DOMRect) => focusY < rect.top ? rect.top - focusY
+        : focusY > rect.bottom ? focusY - rect.bottom : 0;
+      return distance(a.rect) - distance(b.rect);
+    });
+
+  for (const { element, rect } of candidates) {
+    try {
+      const targetY = Math.max(rect.top + 1, Math.min(focusY, rect.bottom - 1));
+      const hit = view.posAtCoords({
+        left: Math.min(rect.right - 1, Math.max(rect.left + Math.min(24, Math.max(2, rect.width / 4)), 1)),
+        top: targetY,
+      });
+      const pos = hit?.pos ?? view.posAtDOM(element, 0, -1);
+      const cursor = sourceOffsetForProsePosition(view.state, serializer, pos);
+      const cursorRect = cursor ? rectFromCoordinates(view.coordsAtPos(cursor.prosePos, 1)) : null;
+      // 普通长段落保留关注线穿过的具体软换行，而不是回到段落开头。
+      if (cursor && cursorRect && Math.abs(cursorRect.top - targetY) <= lineHeight * 2) {
+        return { offset: cursor.offset, top: cursorRect.top, prosePos: cursor.prosePos };
+      }
+
+      // 图片、图册等原子块没有内部字符坐标：记住顶层 PM 位置和块内进度。源码没有改动时
+      // 再切回来可直接恢复到同一张大图的同一高度，不经过第二次近似映射。
+      const topLevelPos = topLevelNodePosAt(view, element, pos);
+      if (topLevelPos != null && rect.height > 1) {
+        const edgeSelection = createBlockEdgeSelection(view.state.doc, topLevelPos, -1);
+        const blockCursor = edgeSelection
+          ? sourceOffsetForBlockEdge(view.state, serializer, edgeSelection)
+          : sourceOffsetForProsePosition(view.state, serializer, topLevelPos);
+        if (blockCursor) return {
+          offset: blockCursor.offset,
+          top: targetY,
+          prosePos: topLevelPos,
+          blockProgress: Math.max(0, Math.min(1, (targetY - rect.top) / rect.height)),
+        };
+      }
+
+      if (cursor) return { offset: cursor.offset, top: targetY };
+    } catch { /* 尝试下一块可见内容 */ }
+  }
+  return null;
+
+}
+
+function captureSourceViewport(preferredEditOffset: number | null = null,
+  focusY = viewportFocusY()): ViewportBookmark | null {
+
+  if (!sourceView || !sourceEl) return null;
+  const edge = 12;
+  const viewportBottom = window.innerHeight - edge;
+
+  // 源码刚被修改时，“我刚写的内容”比阅读关注线更符合切回预览后的查看意图。
+  // 只有编辑点仍在当前屏幕内才提升优先级；用户已经把它滚走后仍按当前视口定位。
+  if (preferredEditOffset != null) {
+    const bounded = Math.max(0, Math.min(preferredEditOffset, sourceView.state.doc.length));
+    const rect = sourceRectAtOffset(sourceView, bounded);
+    if (rect && rect.bottom > edge && rect.top < viewportBottom) {
+      return { offset: bounded, top: rect.top };
+    }
+  }
+
+  // 与 WYSIWYG 使用同一关注线；源码光标仅恢复选区，不参与视口决策。
+  const candidates = Array.from(sourceEl.querySelectorAll('.cm-line'))
+    .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+    .filter(({ rect }) => rect.bottom > edge && rect.top < viewportBottom)
+    .sort((a, b) => {
+      const distance = (rect: DOMRect) => focusY < rect.top ? rect.top - focusY
+        : focusY > rect.bottom ? focusY - rect.bottom : 0;
+      return distance(a.rect) - distance(b.rect);
+    });
+
+  for (const { element, rect } of candidates) {
+    try {
+      const targetY = Math.max(rect.top + 1, Math.min(focusY, rect.bottom - 1));
+      const offset = sourceView.posAtCoords({ x: rect.left + Math.min(24, Math.max(2, rect.width / 4)), y: targetY }, false)
+        ?? sourceView.posAtDOM(element, 0);
+      const coords = sourceView.coordsAtPos(offset);
+      return { offset, top: coords?.top ?? targetY };
+    } catch { /* 尝试下一行 */ }
+  }
+  return null;
+
+}
+
+// 标签和重启恢复只保存文档位置，不保存窗口像素坐标。缩放或窗口尺寸变化后，
+// 旧 scrollTop 对应的章节已不同；PM 位置与块内进度仍指向同一阅读内容。
+export interface ReadingPosition {
+  mode: 'prose' | 'source';
+  pos: number;
+  size: number;
+  top: number;
+  blockPos?: number;
+  blockProgress?: number;
+}
+
+export function activeReadingMode(): 'prose' | 'source' {
+  return sourceMode ? 'source' : 'prose';
+}
+
+// CSS zoom 会改变页面 scrollTop，但没有改变阅读内容。保留进入源码前的语义锚点；
+// 若缩放前已发生未被 pointer/wheel 捕获的滚动条拖动，仍标记为真实视口变化。
+export function noteSourceZoomRestored(beforeScrollTop: number): void {
+  if (!sourceMode || !sourceViewportSession) return;
+  if (sourceViewportSession.sourceScrollTop != null &&
+      Math.abs(beforeScrollTop - sourceViewportSession.sourceScrollTop) > 2)
+    sourceViewportSession.dirty = true;
+  sourceViewportSession.sourceScrollTop = pageScroller().scrollTop;
+}
+
+/** CSS zoom/宽度变化后，先让 CodeMirror 更新虚拟行几何，再读取源码阅读锚点。 */
+export function afterSourceLayout(callback: () => void): void {
+  if (sourceMode && sourceView) {
+    sourceView.requestMeasure({ read: () => null, write: callback });
+  } else {
+    callback();
+  }
+}
+
+export function captureReadingPosition(focusY = viewportFocusY()): ReadingPosition | null {
+  if (sourceMode && sourceView) {
+    const rect = sourceView.contentDOM.getBoundingClientRect();
+    const pos = sourceView.posAtCoords({ x: Math.max(rect.left + 4, window.innerWidth / 2), y: focusY }, false);
+    if (pos == null) return null;
+    const coords = sourceRectAtOffset(sourceView, pos);
+    if (!coords) return null;
+    return { mode: 'source', pos, size: sourceView.state.doc.length, top: coords.top };
+  }
+  if (!proseView || !wysiwygEl || wysiwygEl.style.display === 'none') return null;
+  const rect = proseView.dom.getBoundingClientRect();
+  const hit = proseView.posAtCoords({ left: Math.max(rect.left + 4, Math.min(rect.right - 4, window.innerWidth / 2)), top: focusY });
+  if (!hit) return null;
+  const pos = hit.pos;
+  const position: ReadingPosition = { mode: 'prose', pos, size: proseView.state.doc.content.size, top: focusY };
+  const $pos = proseView.state.doc.resolve(pos);
+  if ($pos.depth > 0) {
+    const blockPos = $pos.before(1);
+    const topNode = proseView.state.doc.nodeAt(blockPos);
+    const dom = proseView.nodeDOM(blockPos);
+    if (dom instanceof HTMLElement) {
+      const block = dom.getBoundingClientRect();
+      // 列表和长段落必须使用精确字符坐标；块内比例只适用于不可拆分的媒体盒。
+      const atomicMedia = topNode?.type.name === 'imageGroup' ||
+        topNode?.type.name === 'math_block' || topNode?.type.name === 'code_block' ||
+        topNode?.type.name === 'mica_html_block' || topNode?.type.name === 'mica_html_table' ||
+        topNode?.firstChild?.type.name === 'image';
+      if (atomicMedia && block.height > 48) {
+        position.blockPos = blockPos;
+        position.blockProgress = Math.max(0, Math.min(1, (focusY - block.top) / block.height));
+      }
+    }
+  }
+  // 命中线只负责选字符。恢复读的是字符行顶，必须保存同一个几何量；
+  // 把 focusY 当行顶会让每次缩放/重启都凭空移动半行到一行。
+  const actual = readingPositionRect(position);
+  if (!actual) return null;
+  position.top = actual.top;
+  return position;
+}
+
+function readingPositionRect(position: ReadingPosition): DOMRect | null {
+  if (position.mode === 'source' && sourceMode && sourceView) {
+    const offset = Math.max(0, Math.min(position.pos, sourceView.state.doc.length));
+    return sourceRectAtOffset(sourceView, offset);
+  }
+  if (position.mode !== 'prose' || sourceMode || !proseView) return null;
+  const view = proseView;
+  if (position.blockPos != null && position.blockProgress != null) {
+    const dom = view.nodeDOM(Math.max(0, Math.min(position.blockPos, view.state.doc.content.size)));
+    if (dom instanceof HTMLElement) {
+      const rect = dom.getBoundingClientRect();
+      return pointRectAtY(rect, rect.top + rect.height * position.blockProgress);
+    }
+  }
+  try {
+    return rectFromCoordinates(view.coordsAtPos(Math.max(0, Math.min(position.pos, view.state.doc.content.size)), 1));
+  } catch { return null; }
+}
+
+/** 窗口宽度连续变化时每帧只读一次固定文档位置的几何；调用方负责合并滚动写入。 */
+export function readingPositionDelta(position: ReadingPosition): number | null {
+  const rect = readingPositionRect(position);
+  return rect ? rect.top - position.top : null;
+}
+
+/** 几何提交期间保留真正的阅读块，避免按临时 scrollTop 把锚点变成空壳。 */
+export function pinReadingPosition(position: ReadingPosition | null): () => void {
+  return position?.mode === 'prose' && !sourceMode && proseView
+    ? pinWindowedPosition(proseView, Math.max(0, Math.min(
+      position.blockPos ?? position.pos, proseView.state.doc.content.size))) : () => {};
+}
+
+export function restoreReadingPosition(position: ReadingPosition, onComplete?: (settled: boolean) => void): void {
+  if (position.mode === 'source' && sourceMode && sourceView) {
+    restoreViewportBookmark({ offset: position.pos, top: position.top }, () => readingPositionRect(position),
+      settled => onComplete?.(settled), sourceEl);
+    return;
+  }
+  if (position.mode === 'prose' && !sourceMode && proseView) {
+    const release = pinReadingPosition(position);
+    restoreViewportBookmark({ offset: 0, top: position.top }, () => readingPositionRect(position),
+      settled => { release(); onComplete?.(settled); }, wysiwygEl);
+    return;
+  }
+  onComplete?.(false);
+}
+
+function proseViewportBookmarkRect(
+  view: ProseEditorView,
+  selection: Selection | null,
+  bookmark: ViewportBookmark,
+): DOMRect | null {
+  if (bookmark.prosePos != null && bookmark.blockProgress != null) {
+    try {
+      const dom = view.nodeDOM(Math.max(0, Math.min(bookmark.prosePos, view.state.doc.content.size)));
+      if (dom instanceof HTMLElement) {
+        const rect = dom.getBoundingClientRect();
+        const y = rect.top + rect.height * Math.max(0, Math.min(1, bookmark.blockProgress));
+        return pointRectAtY(rect, y);
+      }
+    } catch { /* 源码改变或节点消失后回退到语义偏移 */ }
+  }
+  return selection ? proseSelectionRect(view, selection, false) : null;
+}
+
+function sourceRectAtOffset(view: CmEditorView, offset: number): DOMRect | null {
+  const bounded = Math.max(0, Math.min(offset, view.state.doc.length));
+  try {
+    const coords = rectFromCoordinates(view.coordsAtPos(bounded));
+    if (coords) return coords;
+  } catch { /* 虚拟视口外的位置改用行块几何 */ }
+  try {
+    const block = view.lineBlockAt(bounded);
+    // lineBlockAt 的 top/height 已经是 CodeMirror 的屏幕像素坐标系（内部测量时已计入
+    // scaleY）；这里只加 documentTop。再次乘 scaleY 会在 150% 时放大成 225%。
+    const top = view.documentTop + block.top;
+    return new DOMRect(0, top, 1, Math.max(1, block.height));
+  } catch {
+    return null;
+  }
+}
+
+interface TextLineInfo {
+  text: string;
+  start: number;
+}
+
+function textLines(value: string): TextLineInfo[] {
+  const lines: TextLineInfo[] = [];
+  let start = 0;
+  for (let i = 0; i <= value.length; i++) {
+    if (i !== value.length && value.charCodeAt(i) !== 10) continue;
+    const raw = value.slice(start, i);
+    lines.push({ text: raw.endsWith('\r') ? raw.slice(0, -1) : raw, start });
+    start = i + 1;
+  }
+  return lines;
+}
+
+function lineSignature(line: string): string {
+  return line.trimEnd().replace(/^(\s*)[-+*](\s+(?:\[[ xX]\]\s+)?)/, '$1•$2');
+}
+
+// 使用单调差异映射，避免复制出的重复段落被按相似度误认成当前位置。
+function mapOffsetToNormalizedMarkdown(source: string, normalized: string, offset: number): number {
+  return (mapSourceOffset(source, normalized, offset));
+}
+
+interface SourceSelectionProbe {
+  selection: Selection;
+  offset: number;
+}
+
+const MATH_RANGE_START = 'MICA_MATH_CURSOR_RANGE_START_6E6905';
+const MATH_RANGE_END = 'MICA_MATH_CURSOR_RANGE_END_6E6905';
+
+interface MathBlockSourceCursor {
+  pos: number;
+  offset: number;
+}
+
+// 公式范围一次性批量标记并序列化，禁止逐公式重复序列化整篇文章。
+const mathSourceRanges = new RecentCache<ProseNode, Array<{ pos: number; from: number; to: number }>>(8);
+function mathBlockCursorFromSourceOffset(
+  state: EditorState,
+  serializer: (doc: ProseNode) => string,
+  sourceOffset: number,
+): MathBlockSourceCursor | null {
+
+    const block = blockAtSource(state.doc, serializer, sourceOffset);
+    const localState = block?.state ?? state;
+    const target = block ? sourceOffset - block.from + block.leading : sourceOffset;
+    const doc = localState.doc;
+    let ranges = mathSourceRanges.get(doc);
+    if (!ranges) {
+      ranges = [];
+      const nodes: Array<{ pos: number; value: string }> = [];
+      doc.descendants((node, pos) => {
+        if (node.type.name === 'math_block') nodes.push({ pos, value: String(node.attrs.value ?? '') });
+      });
+      if (nodes.length) {
+        const clean = serializedDocument(doc, serializer);
+        let prefix = MATH_RANGE_START;
+        while (clean.includes(prefix)) prefix += 'X';
+        const tr = localState.tr;
+        nodes.forEach(({ pos, value }, index) => {
+          tr.setNodeMarkup(pos, undefined, { ...doc.nodeAt(pos)!.attrs,
+            value: `${prefix}${index}S${MATH_RANGE_END}${value}${prefix}${index}E${MATH_RANGE_END}` });
+        });
+
+        const marked = serializer(tr.doc);
+        const pattern = new RegExp(`${prefix}(\\d+)([SE])${MATH_RANGE_END}`, 'g');
+        const starts = new Map<number, number>();
+        let removed = 0;
+        const restored = marked.replace(pattern, (marker, rawIndex: string, side: string, offset: number) => {
+          const index = Number(rawIndex);
+          const originalOffset = offset - removed;
+          removed += marker.length;
+          if (side === 'S') starts.set(index, originalOffset);
+          else if (starts.has(index)) ranges!.push({ pos: nodes[index].pos, from: starts.get(index)!, to: originalOffset });
+          return '';
+        });
+        // 标记必须可无损移除；不采用改变了排版的探针坐标。
+        if (restored !== clean) ranges = [];
+      }
+      mathSourceRanges.set(doc, ranges);
+    }
+    const range = ranges.find(item => target >= item.from && target <= item.to);
+    return range ? { pos: (block?.pos ?? 0) + range.pos, offset: target - range.from } : null;
+
+}
+
+// 源码偏移 → PM 选区的反向映射：在“已解析的干净文档”候选位置临时插入哨兵，只序列化、不 dispatch，
+// 哨兵在序列化结果中的下标就是该 PM 位置的源码偏移。这样哨兵永远不进入 Markdown 解析器，图册/表格/HTML
+// 优先通过已验证的源码块索引缩小范围；无法分段时才回退到全文探针。
+// 同一文档的光标与视口映射共享序列化探针，源码输入后的模式切换也可复用。
+const sourceProbeCache = new RecentCache<ProseNode, { clean: string; probes: Map<string, SourceSelectionProbe | null> }>(8);
+function selectionFromSourceOffset(
+  state: EditorState,
+  serializer: (doc: ProseNode) => string,
+  sourceOffset: number,
+  sourceLength: number,
+  includeBlockEdges = false,
+  localOnly = false,
+): Selection {
+
+  if (!localOnly) {
+    const block = blockAtSource(state.doc, serializer, sourceOffset);
+    if (block && block.state.doc.content.size < state.doc.content.size) {
+      const localOffset = sourceOffset - block.from + block.leading;
+      return liftSelection(selectionFromSourceOffset(block.state, serializer, localOffset,
+        block.text.length, includeBlockEdges, true), state.doc, block.pos);
+    }
+  }
+  const doc = state.doc;
+  let cached = sourceProbeCache.get(doc);
+  if (!cached) {
+    cached = { clean: (serializedDocument(doc, serializer)) , probes: new RecentCache(128) };
+    sourceProbeCache.set(doc, cached);
+  }
+  const clean = cached.clean;
+  const target = Math.max(0, Math.min(sourceOffset, sourceLength));
+  const cache = cached.probes;
+  const best: { value: SourceSelectionProbe | null } = { value: null };
+
+  const probe = (pos: number, bias: -1 | 1): SourceSelectionProbe | null => {
+    const bounded = Math.max(0, Math.min(pos, doc.content.size));
+    const found = Selection.findFrom(doc.resolve(bounded), bias, true) ?? Selection.near(doc.resolve(bounded), bias);
+    const key = `${found.from}:${found.to}:${found.head}`;
+    if (cache.has(key)) return cache.get(key) ?? null;
+    try {
+      const marked = (serializer(state.tr.insertText(CURSOR_SENTINEL, found.head).doc)) ;
+      const offset = marked.indexOf(CURSOR_SENTINEL);
+      const result = offset >= 0
+        ? { selection: found, offset: mapTemporaryMarkerOffset(marked, clean, offset) }
+        : null;
+      cache.set(key, result);
+      return result;
+    } catch {
+      cache.set(key, null);
+      return null;
+    }
+  };
+
+  const consider = (candidate: SourceSelectionProbe | null) => {
+    if (!candidate) return;
+    if (!best.value || Math.abs(candidate.offset - target) < Math.abs(best.value.offset - target)) {
+      best.value = candidate;
+    }
+  };
+
+  let low = 0;
+  let high = doc.content.size;
+  for (let i = 0; i < 24 && low <= high; i++) {
+    const mid = Math.floor((low + high) / 2);
+    const forward = probe(mid, 1);
+    consider(forward);
+    consider(probe(mid, -1));
+    if (!forward) break;
+    if (forward.offset === target) break;
+    if (forward.offset < target) low = mid + 1;
+    else high = mid - 1;
+  }
+
+  // 二分落点附近补少量候选，覆盖原子节点边界和 Selection.findFrom 的跳跃区间。
+  for (const center of [low, high]) {
+    for (let delta = -4; delta <= 4; delta++) {
+      consider(probe(center + delta, 1));
+      consider(probe(center + delta, -1));
+    }
+  }
+  consider(probe(0, 1));
+  consider(probe(doc.content.size, -1));
+
+  if (includeBlockEdges) {
+    // 普通 Selection.findFrom 无法表达原子块的左右边缘，会把 `</div>` 后的源码光标
+    // 吸到下一段/下一列表项。只在模式切换时检查最靠近文本候选的少量语义块，避免
+    // 源码每次击键都为全文所有块重复序列化。
+    const estimatedPos = best.value?.selection.head
+      ?? Math.round((sourceLength > 0 ? target / sourceLength : 0) * doc.content.size);
+    const nearbyBlocks: Array<{ pos: number; distance: number }> = [];
+    doc.descendants((node, pos) => {
+      if (isBoundaryBlock(node)) nearbyBlocks.push({ pos, distance: Math.abs(pos - estimatedPos) });
+      return true;
+    });
+    nearbyBlocks.sort((a, b) => a.distance - b.distance);
+
+    let boundaryBest: SourceSelectionProbe | null = null;
+    for (const { pos } of nearbyBlocks.slice(0, 6)) {
+      for (const side of [-1, 1] as const) {
+        const edge = createBlockEdgeSelection(doc, pos, side);
+        if (!edge) continue;
+        const mapped = sourceOffsetForBlockEdge(state, serializer, edge);
+        if (!mapped) continue;
+        const candidate = { selection: edge, offset: mapped.offset };
+        if (!boundaryBest || Math.abs(candidate.offset - target) < Math.abs(boundaryBest.offset - target)) {
+          boundaryBest = candidate;
+        }
+      }
+    }
+    const textDistance = best.value ? Math.abs(best.value.offset - target) : Number.POSITIVE_INFINITY;
+    const boundaryDistance = boundaryBest ? Math.abs(boundaryBest.offset - target) : Number.POSITIVE_INFINITY;
+    if (boundaryBest && boundaryDistance <= textDistance) return boundaryBest.selection;
+  }
+
+  if (best.value) return normalizeSourceMappedSelection(state, best.value.selection);
+  const ratio = sourceLength > 0 ? target / sourceLength : 0;
+  return Selection.near(doc.resolve(Math.round(ratio * doc.content.size)), 1);
+
+}
+
+// 列表语义块前的空 paragraph 只承载圆点/序号/任务框，不是可见编辑行。源码的列表标记
+// 映射到这里时应恢复成同一块前边界；否则程序化 TextSelection 会画在 marker 盒左缘，
+// 与用户鼠标点击得到的块边缘光标横向错开。
+function normalizeSourceMappedSelection(state: EditorState, selection: Selection): Selection {
+  if (
+    !(selection instanceof TextSelection) ||
+    !selection.empty ||
+    selection.$from.parent.type.name !== 'paragraph' ||
+    selection.$from.parent.content.size !== 0
+  ) return selection;
+  const context = listItemContextAt(selection.$from);
+  if (!context || context.node.firstChild !== selection.$from.parent || context.node.childCount < 2) {
+    return selection;
+  }
+  const blockPos = context.pos + 1 + context.node.firstChild.nodeSize;
+  return createBlockEdgeSelection(state.doc, blockPos, -1) ?? selection;
+}
+
+// 显示源码模式：同一文件始终复用 CodeMirror 视图；文档和历史的唯一真相在 ProseMirror。
+let sourcePresentationBody = '';
 function showSourceView(doc: string) {
+
+  sourcePresentationBody = doc;
   if (!sourceEl) return;
   sourceEl.style.display = 'block';
   if (!sourceView) {
     sourceView = createSourceView(sourceEl, doc, {
       onChange: handleSourceChange,
+      onInsert: (view) => editorScrollPolicy.requestSourceComfortScroll(
+        () => rectFromCoordinates(view.coordsAtPos(view.state.selection.main.head)),
+        () => {
+          const value = Number.parseFloat(getComputedStyle(view.contentDOM).lineHeight);
+          return Number.isFinite(value) && value > 0 ? value : 27;
+        },
+        sourceEl,
+      ),
+      onUndo: () => runSourceHistory(undo),
+      onRedo: () => runSourceHistory(redo),
+      onCommand: command => { executeCommand(command, true); return true; },
       onCompositionStart,
       onCompositionEnd,
-    });
+      onSelectionChange: () => {
+        if (sourceView?.hasFocus) outlineFollowCaret = true;
+        scheduleOutlineTracking();
+      },
+    }, sourceLineNumberMode);
   } else {
     setSourceDoc(sourceView, doc);
   }
   // 显示后量一次几何（防止此前 display:none 期间测量为 0）。
   sourceView.requestMeasure();
+  resetSourceHistory(sourceView);
+
 }
 
 function hideSourceView() {
-  if (sourceEl) sourceEl.style.display = 'none';
+  if (sourceEl) {
+    sourceEl.style.display = 'none';
+    sourceEl.style.visibility = '';
+  }
 }
 
 export function setSourceMode(enabled: boolean) {
+  // 源码检查点可能在 WebView 仍忙于解析时就通知 WinUI 重建大纲；先截断旧的侧栏跟随。
+  const switching = enabled !== sourceMode && !!rootEl && !!wysiwygEl && !!sourceEl;
+  if (switching) window.dispatchEvent(new Event('mica:zoom-cancel-preview'));
+  const finishOutline = switching ? beginModeOutlineTransition() : () => {};
+  if (!enabled) commitPendingSource();
+
+  refreshDocumentTools();
   if (enabled === sourceMode || !rootEl || !wysiwygEl || !sourceEl) return;
+  releaseOutlinePin();
+  outlineFollowCaret = false;
+  // 快捷键切换时 WebView 仍有焦点，可以无滚动地把焦点交给新编辑器；XAML 开关触发时则保持宿主焦点。
+  const retainEditorFocus = document.hasFocus();
+  cancelViewportRestore();
 
   if (enabled) {
-    // WYSIWYG -> source：序列化 + 取光标偏移/视口 Y（须在隐藏 wysiwyg 前量坐标）。
+    // WYSIWYG -> source：分别采集选区与视口语义锚点。
     const cur = serializeWithCursor();
     const md = cur.md;
-    // 比例兜底（映射失败时用）。
-    const sc = docScroller();
-    const ratio = sc.scrollHeight > sc.clientHeight ? sc.scrollTop / (sc.scrollHeight - sc.clientHeight) : 0;
+    let viewportBookmark: ViewportBookmark | null = null;
+    sourceModeBookmark = null;
+    if (editorInstance) {
+      editorInstance.action((ctx) => {
+        const view = ctx.get(editorViewCtx);
+        if (cur.ok) {
+          sourceModeBookmark = {
+            markdown: md,
+            offset: cur.offset,
+            selection: view.state.selection.toJSON(),
+          };
+        }
+        viewportBookmark = captureProseViewport(view, ctx.get(serializerCtx), md, modeSwitchFocusY());
+      });
+    }
+    sourceViewportSession = viewportBookmark
+      ? { bookmark: viewportBookmark, markdown: md, dirty: false, lastEditOffset: null,
+          proseScrollTop: pageScroller().scrollTop, sourceScrollTop: null }
+      : null;
+    // 先采集仍在屏幕上的旧视口，再暂停其余滚动写入者并切换布局。
+    editorScrollPolicy.setSuspended(true);
     wysiwygEl.style.display = 'none';
+    // 首次打开源码时，CodeMirror 对远处软换行的高度只有估计值。
+    // 两次测量和定位完成之前不显示中间视口，避免章节先落到底部再跳到顶部。
+    sourceEl.style.visibility = 'hidden';
+    refreshBlockBoundaryVisuals();
     showSourceView(md);
     sourceMode = true;
     const off = cur.ok ? Math.min(cur.offset, sourceView!.state.doc.length) : 0;
     if (cur.ok && sourceView) sourceView.dispatch({ selection: { anchor: off } });
-    sourceView?.focus();
-    requestAnimationFrame(() => {
-      // 关键：布局生效后再 requestMeasure——CM 在 display:none→显示瞬间测量会得到 0 视口、
-      // 只渲染光标附近几行（用户反馈「切过来一片空白、点一下才出来」）。这里强制重量一次。
-      sourceView?.requestMeasure();
-      if (cur.ok && cur.anchorY != null && sourceView) {
-        try {
-          const c = sourceView.coordsAtPos(off);
-          if (c) { docScroller().scrollTop += c.top - cur.anchorY; return; }
-        } catch { /* 落到比例兜底 */ }
-      }
-      const s = docScroller();
-      s.scrollTop = ratio * Math.max(0, s.scrollHeight - s.clientHeight);
-    });
-    // 再补一帧 measure：滚动调整后视口变了，确保新进入视口的行都渲染出来。
-    requestAnimationFrame(() => requestAnimationFrame(() => sourceView?.requestMeasure()));
+    const source = sourceView;
+    const revealSource = () => {
+      if (!sourceMode || !sourceEl || sourceView !== source) return;
+      sourceEl.style.visibility = '';
+      // visibility:hidden 的 contenteditable 不可聚焦；必须等最终呈现后交接焦点。
+      // 恢复期间焦点已移到宿主时，不重新抢回。禁止浏览器因聚焦再滚到光标。
+      if (retainEditorFocus && document.hasFocus()) source?.contentDOM.focus({ preventScroll: true });
+    };
+    const restoreBookmark = viewportBookmark as ViewportBookmark | null;
+    restoreViewportBookmark(
+      restoreBookmark,
+      () => source && restoreBookmark
+        ? sourceRectAtOffset(source, restoreBookmark.offset)
+        : null,
+      (settled) => {
+        if (!settled || !source) {
+          if (sourceMode && sourceEl) {
+            revealSource();
+            editorScrollPolicy.setSuspended(false);
+          }
+          finishOutline();
+          return;
+        }
+        // 首次定位后 CodeMirror 才渲染目标附近的软换行。等它测出真实行高，
+        // 在隐藏状态下按同一语义锚点校正一次，再呈现最终视口。
+        source?.requestMeasure({
+          read: () => null,
+          write: () => {
+            if (!sourceMode || !sourceEl) return;
+            restoreViewportBookmark(
+              restoreBookmark,
+              () => source && restoreBookmark ? sourceRectAtOffset(source, restoreBookmark.offset) : null,
+              () => {
+                if (!sourceMode || !sourceEl) return;
+                revealSource();
+                source?.requestMeasure();
+                if (sourceViewportSession) sourceViewportSession.sourceScrollTop = pageScroller().scrollTop;
+                editorScrollPolicy.setSuspended(false);
+                finishOutline();
+              },
+              sourceEl,
+            );
+          },
+        });
+      },
+      sourceEl,
+    );
   } else {
-    // source -> WYSIWYG：取源码光标偏移 + 视口 Y，重建后把光标滚回同一 Y。
+    // source -> WYSIWYG：文档已在源码输入时持续同步，这里只恢复选区和视口。
+    captureDocumentSession(); // 同一 PM 文档保留源码原文，纯切换不生成额外磁盘修改。
     const md = sourceView ? getSourceDoc(sourceView) : '';
+    // 什么都没看/没改就切回时复用进入源码前的同一语义锚点，阻断
+    // “渲染→源码近似一次、源码→渲染再近似一次”的累计漂移。
+    const roundTrip = sourceViewportSession;
+    const sourceScrolled = roundTrip?.sourceScrollTop != null &&
+      Math.abs(pageScroller().scrollTop - roundTrip.sourceScrollTop) > 2;
+    const unchangedViewport = !!roundTrip && roundTrip.sourceScrollTop != null &&
+      !roundTrip.dirty && !sourceScrolled &&
+      roundTrip.markdown === md;
+    const viewportBookmark = unchangedViewport
+      ? roundTrip!.bookmark
+      : captureSourceViewport(roundTrip?.lastEditOffset ?? null, modeSwitchFocusY());
+    sourceViewportSession = null;
     let offset: number | null = null;
-    let anchorY: number | null = null;
     if (sourceView) {
-      const head = sourceView.state.selection.main.head;
-      try { const c = sourceView.coordsAtPos(head); if (c) { offset = head; anchorY = c.top; } } catch { /* ignore */ }
+      offset = sourceView.state.selection.main.head;
     }
+    const bookmarkUnchanged = !!sourceModeBookmark &&
+      sourceModeBookmark.markdown === md && sourceModeBookmark.offset === offset;
+    const semanticSelection = bookmarkUnchanged ? sourceModeBookmark!.selection : null;
+    editorScrollPolicy.setSuspended(true);
     sourceMode = false;
     hideSourceView();
+    // 先让渲染视图参与布局，再在不可见状态下完成占位、行内装饰及阅读锚点。
+    // 否则首帧会显示旧窗口的装饰，下一帧再把章节标题推离视口。
+    // opacity 不妨碍 posAtCoords/elementFromPoint 命中正在准备的真实块。
+    wysiwygEl.style.opacity = '0';
     wysiwygEl.style.display = '';
-    void rebuildWysiwygSynced(md, offset, anchorY);
+    (window.dispatchEvent(new Event('mica:block-window-check-geometry')));
+    restoreWysiwygFromSourceView(md, offset, semanticSelection, viewportBookmark, retainEditorFocus,
+      unchangedViewport ? roundTrip!.proseScrollTop : undefined, finishOutline);
   }
+
 }
 
-// 源码→渲染：用哨兵把源码光标精确还原到渲染文档，并把光标滚回切换前的视口 Y。
-async function rebuildWysiwygSynced(markdown: string, offset: number | null, anchorY: number | null) {
-  if (!wysiwygEl) return;
-  if (editorInstance) {
-    try { await editorInstance.destroy(); } catch { /* ignore */ }
-    editorInstance = null;
+// 源码→渲染：检查点已经提交，此处恢复坐标和渲染装饰。
+function restoreWysiwygFromSourceView(
+  markdown: string,
+  offset: number | null,
+  semanticSelection: ReturnType<Selection['toJSON']> | null,
+  viewportBookmark: ViewportBookmark | null,
+  retainEditorFocus: boolean,
+  exactScrollTop?: number,
+  finishOutline?: () => void,
+) {
+  if (!wysiwygEl || !editorInstance) {
+    if (wysiwygEl) wysiwygEl.style.opacity = '';
+    editorScrollPolicy.setSuspended(false);
+    finishOutline?.();
+    return;
   }
-  wysiwygEl.innerHTML = '';
-  // 在安全偏移处插哨兵后再渲染；渲染完找到哨兵 → 删除 + 落光标。
-  const useSentinel = offset != null;
-  let buildMd = markdown;
-  if (useSentinel) {
-    const o = safeSourceOffset(markdown, offset!);
-    buildMd = markdown.slice(0, o) + CURSOR_SENTINEL + markdown.slice(o);
-  }
-  await buildMilkdown(buildMd);
-  computeAndSendStats(markdown);                                    // 统计/大纲用干净 md
-  if (currentRelPath) notifyContentChange(currentRelPath, markdown); // 存干净 md
+  editorInstance.action((ctx) => {
+    const view = ctx.get(editorViewCtx);
+    const serializer = ctx.get(serializerCtx);
+    let tr = view.state.tr;
+    const normalizedMarkdown = (serializedDocument(view.state.doc, serializer)) ;
+    const normalizedOffset = offset == null
+      ? null
+      : mapOffsetToNormalizedMarkdown(markdown, normalizedMarkdown, offset);
+    const normalizedViewportOffset = viewportBookmark == null
+      ? null
+      : mapOffsetToNormalizedMarkdown(markdown, normalizedMarkdown, viewportBookmark.offset);
+    const nextState = view.state;
+    const mathCursor = semanticSelection || normalizedOffset == null
+      ? null
+      : mathBlockCursorFromSourceOffset(nextState, serializer, normalizedOffset);
+    let selection: Selection;
+    try {
+      selection = mathCursor
+        ? NodeSelection.create(tr.doc, mathCursor.pos)
+        : semanticSelection
+        ? Selection.fromJSON(tr.doc, semanticSelection)
+        : normalizedOffset == null
+          ? Selection.near(tr.doc.resolve(0), 1)
+          : selectionFromSourceOffset(nextState, serializer, normalizedOffset, normalizedMarkdown.length, true);
+    } catch {
+      selection = mathCursor
+        ? NodeSelection.create(tr.doc, mathCursor.pos)
+        : normalizedOffset == null
+        ? Selection.near(tr.doc.resolve(0), 1)
+        : selectionFromSourceOffset(nextState, serializer, normalizedOffset, normalizedMarkdown.length, true);
+    }
+    selection = normalizeSourceMappedSelection(nextState, selection);
+    if (mathCursor) {
+      requestMathBlockCursorRestore(view, mathCursor.pos, mathCursor.offset);
+    }
+    tr = tr.setSelection(selection);
+    (view.dispatch(tr.setMeta(inlineSourceRefreshMeta(tr.doc), true).setMeta('addToHistory', false)));
+    if (retainEditorFocus && !mathCursor) view.dom.focus({ preventScroll: true });
+    const anchorSelection = normalizedViewportOffset == null
+      ? null
+      : viewportBookmark?.prosePos != null
+        ? Selection.near(view.state.doc.resolve(viewportBookmark.prosePos))
+      : selectionFromSourceOffset(view.state, serializer, normalizedViewportOffset, normalizedMarkdown.length, true);
+    const releaseAnchor = exactScrollTop == null
+      ? (pinWindowedPosition(view, anchorSelection?.head ?? null))
+      : () => {};
+    restoreViewportBookmark(
+      viewportBookmark,
+      () => viewportBookmark ? proseViewportBookmarkRect(view, anchorSelection, viewportBookmark) : null,
+      (settled) => {
+        if (!sourceMode && (settled || !viewportBookmark)) {
+          const page = pageScroller() as HTMLElement;
+          const previousOverflowAnchor = page.style.overflowAnchor;
+          page.style.overflowAnchor = 'none';
+          const finishGeometry = beginViewportGeometry();
+          try {
+            window.dispatchEvent(new Event('mica:inline-source-viewport-before-reveal'));
+            window.dispatchEvent(new Event('mica:block-window-refresh-before-reveal'));
+            const rect = viewportBookmark
+              ? proseViewportBookmarkRect(view, anchorSelection, viewportBookmark) : null;
+            if (rect && viewportBookmark) {
+              const delta = rect.top - viewportBookmark.top;
+              if (Math.abs(delta) >= 0.75) {
 
-  let placed = false;
-  // buildMilkdown 已重建并赋值 editorInstance，但上面 `editorInstance = null` 的窄化在 await 后
-  // 未被 TS 控制流还原（buildMilkdown 是顶层函数、非嵌套），故用断言读回真实值。
-  const inst = editorInstance as Editor | null;
-  // 始终扫描并剥除所有哨兵（含历史损坏遗留在原子 value 里的），即使本次没插哨兵也自愈。
-  if (inst) {
-    inst.action((ctx) => {
-      const view = ctx.get(editorViewCtx);
-      const origDoc = view.state.doc;
-      const { textHits, attrHits } = scanSentinels(origDoc);
-      // 先在**原始**文档里定下「光标锚点」（再随清理事务 map 到最终位置，避免删除位移算错）：
-      //   ① 有文本哨兵：若它落在某原子内部（行内代码把文本存成 content → 哨兵进了原子里，光标放进去会
-      //      不显示，用户 #2）→ 锚到该原子**之后**；否则锚到哨兵原位（普通文本，精确）。
-      //   ② 无文本哨兵、但哨兵被吞进某原子的 value（<sub>2</sub> 这类）→ 锚到该原子之后。
-      //   ③ 实在没有任何哨兵 → 才按偏移比例估算（绝不让光标消失）。
-      let anchorOrig: number | null = null;
-      if (textHits.length) {
-        anchorOrig = enclosingAtomAfter(origDoc, textHits[0]) ?? textHits[0];
-      } else if (attrHits.length) {
-        anchorOrig = attrHits[0].pos + attrHits[0].node.nodeSize;
-      }
-      let tr = view.state.tr;
-      // ① 清原子 value 里的哨兵（setNodeMarkup 不改 size）。
-      for (const h of attrHits) {
-        const cleaned = (h.node.attrs.value as string).split(CURSOR_SENTINEL).join('');
-        tr.setNodeMarkup(h.pos, undefined, { ...h.node.attrs, value: cleaned });
-      }
-      // ② 删文本里的哨兵（含行内代码 content 里的；从后往前删避免位移）。
-      for (const p of [...textHits].reverse()) tr = tr.delete(p, p + CURSOR_SENTINEL.length);
-      const docSize = tr.doc.content.size;
-      // 把锚点经事务 mapping 映射到最终位置（删除/清理后的位移由 mapping 自动修正）。
-      let caret: number;
-      if (anchorOrig != null) {
-        caret = tr.mapping.map(anchorOrig, -1);
-      } else {
-        const ratio = markdown.length > 0 && offset != null ? Math.min(1, Math.max(0, offset / markdown.length)) : 0;
-        caret = Math.round(ratio * docSize);
-      }
-      try { tr.setSelection(Selection.near(tr.doc.resolve(Math.min(Math.max(caret, 0), docSize)), 1)); } catch { /* ignore */ }
-      // **关键**：哨兵清理事务**不进撤销历史**（addToHistory:false）——否则它是新编辑器历史里的第一条可撤销事务，
-      // Ctrl+Z 会把它撤销→哨兵 □ 复活 + 光标跳回文档开头（用户报）。标记后哨兵永不可被 undo 带回。
-      tr.setMeta('addToHistory', false);
-      view.dispatch(tr);
-      view.focus();                       // 始终聚焦，保证 caret 可见（修「切换后光标消失」）
-      placed = true;
-      // 等布局稳定后把光标滚回切换前的视口 Y（双 rAF；图片异步加载导致的偏差用户已接受）。
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        try {
-          const c = view.coordsAtPos(view.state.selection.head);
-          if (c && anchorY != null) docScroller().scrollTop += c.top - anchorY;
-        } catch { /* ignore */ }
-      }));
-    });
-  }
+                page.scrollTop += delta;
+              }
+            }
+          } finally {
+            finishGeometry();
+            page.style.overflowAnchor = previousOverflowAnchor;
+          }
+        }
+        if (!sourceMode) wysiwygEl!.style.opacity = '';
+        releaseAnchor();
+        // 视口书签是阅读意图。恢复完成后，异步插件的旧 scrollIntoView 请求
+        // 不能再把选区拉回旧位置；下一次真实编辑/点击才重新启用光标滚动。
+        if (!sourceMode) editorScrollPolicy.setSuspended(false, true);
+        finishOutline?.();
+      },
+      wysiwygEl,
+      exactScrollTop,
+    );
+  });
 }
 
 async function rebuildWysiwyg(markdown: string, restoreScrollTop?: number) {
   if (!wysiwygEl) return;
   // 重建前若没传还原值，就保住当前滚动位置（如行号开关热重建时别跳顶）。
-  const targetScroll = restoreScrollTop ?? docScroller().scrollTop;
+  const targetScroll = restoreScrollTop ?? pageScroller().scrollTop;
   if (editorInstance) {
+    parsedDocumentCache.clear();
     try { await editorInstance.destroy(); } catch { /* ignore */ }
     editorInstance = null;
   }
@@ -2427,10 +4469,10 @@ async function rebuildWysiwyg(markdown: string, restoreScrollTop?: number) {
   await buildMilkdown(markdown);
   computeAndSendStats(markdown);
   // The text may have changed while in source mode; persist it.
-  if (currentRelPath) notifyContentChange(currentRelPath, markdown);
+  scheduleMarkdownSave(markdown);
   // 还原滚动位置（双 rAF 等布局稳定）。
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    docScroller().scrollTop = targetScroll;
+    pageScroller().scrollTop = targetScroll;
   }));
 }
 
@@ -2460,26 +4502,95 @@ function restoreSelectionAndFocus() {
 // Commands that operate on the current selection/cursor; these need the
 // user's selection restored after a menu click blurs the editor.
 const SELECTION_DEPENDENT = new Set([
-  'bold', 'italic', 'inlineCode', 'strikethrough',
+  'bold', 'italic', 'inlineCode', 'htmlSub', 'htmlSup', 'htmlMark', 'htmlUnderline', 'strikethrough', 'link',
   'heading1', 'heading2', 'heading3', 'heading4', 'heading5', 'heading6',
   'paragraph', 'blockquote', 'codeBlock', 'bulletList', 'orderedList', 'hr', 'table',
-  'mathInline', 'mathBlock', 'taskList', 'selectAll',
+  'mathInline', 'mathBlock', 'taskList', 'selectAll', 'paste', 'pastePlain', 'pasteMarkdown',
+]);
+
+function pasteAsPlainText(view: ProseEditorView, text: string): void {
+  materializeBlockEdge(view);
+  const { state } = view;
+  const { schema } = state;
+  const escape = schema.marks.mica_inline_escape_source.create();
+  const paragraphs = text.replace(/\r\n?/g, '\n').split('\n').map(line => {
+    // 只给 Markdown 定界字符加源码转义，防止即时行内解析再次把纯文本变成格式。
+    const nodes = line.split(/([\\`*_~$<>\[\]])/).filter(Boolean).map(part => {
+      if (part.length === 1 && /[\\`*_~$<>\[\]]/.test(part)) return schema.text('\\' + part, [escape]);
+      return schema.text(part);
+    });
+    return schema.nodes.paragraph.create(null, nodes);
+  });
+  const slice = new Slice(Fragment.fromArray(paragraphs), 1, 1);
+  view.dispatch(state.tr.replaceSelection(slice).setMeta('uiEvent', 'paste').scrollIntoView());
+}
+
+export async function pasteEditorClipboard(view: ProseEditorView, imagesOnly = false, format?: 'pastePlain' | 'pasteMarkdown') {
+  const editor = editorInstance;
+  const path = currentRelPath;
+  const { doc, selection } = view.state;
+  const groupIndices = JSON.stringify(getGroupSelection(view)?.indices ?? []);
+  try {
+    const data = await readEditorClipboard();
+    if (!data.types.length) { reportClipboardIssue('剪贴板中没有可粘贴的内容。'); return; }
+    // 异步读取期间切笔记、编辑或移动选区后，不把旧菜单操作落到新位置。
+    if (editorLoadPending || editorInstance !== editor || currentRelPath !== path ||
+        proseView !== view || !view.dom.isConnected || view.state.doc !== doc ||
+        !view.state.selection.eq(selection) || groupIndices !== JSON.stringify(getGroupSelection(view)?.indices ?? [])) return;
+    if (format) {
+      const text = data.getData('text/plain');
+      if (!text) { reportClipboardIssue('剪贴板中没有文本。'); return; }
+      if (format === 'pastePlain') pasteAsPlainText(view, text);
+      else {
+        const plain = new DataTransfer();
+        plain.setData('text/plain', text);
+        view.pasteText(text, new ClipboardEvent('paste', { clipboardData: plain }));
+      }
+      view.focus();
+      return;
+    }
+    const event = new ClipboardEvent('paste', { clipboardData: data });
+    if (!imagesOnly && data.getData(DOCUMENT_SLICE_FORMAT) && handleRichAssetPaste(view, event, Slice.empty)) return;
+    // HTML 的正文优先于同一快照中的预览位图，不能把混合正文误当成纯图。
+    if (!imagesOnly && !data.getData(MICA_IMAGE_CLIPBOARD) && data.getData('text/html')) {
+      view.pasteHTML(data.getData('text/html'), event); return;
+    }
+    if (handleMicaImagePaste(view, event) || handleImagePaste(view, event) || handleHtmlImagePaste(view, event)) return;
+    if (imagesOnly) { reportClipboardIssue('剪贴板中没有可替换的图片。'); return; }
+    const html = data.getData('text/html');
+    if (html) view.pasteHTML(html, event);
+    else view.pasteText(data.getData('text/plain'), event);
+    view.focus();
+  } catch (error) {
+    reportClipboardIssue(`粘贴未完成：${String(error)}`);
+  }
+}
+
+const TEXT_CONTEXT_COMMANDS = new Set([
+  'bold', 'italic', 'inlineCode', 'htmlSub', 'htmlSup', 'htmlMark', 'htmlUnderline', 'strikethrough', 'link', 'mathInline',
+  'heading1', 'heading2', 'heading3', 'heading4', 'heading5', 'heading6',
+  'paragraph', 'blockquote', 'codeBlock', 'bulletList', 'orderedList', 'taskList',
 ]);
 
 // 插入 HTML 表格（由宿主 WinUI 启动器驱动，经 editor.insertTable IPC）。宿主直接生成 `<table>` HTML 串
 // （含行列/表头/合并/对齐/预设/圆角/线宽），这里用 parseHtmlTable 还原成 PM 节点插到光标处。插入后样式/合并
 // 都在节点属性里，序列化时落回 `<table>` 的 style/data-*（见 htmlTable.ts）。
 export function insertTable(html: string) {
-  if (!editorInstance || sourceMode || !html) return;
+  if (!editorInstance || !html) return;
+  if (sourceMode && sourceView) {
+    flushSourceComposition(sourceView);
+    insertSourceBlock(sourceView, html);
+    return;
+  }
   restoreSelectionAndFocus();
   editorInstance.action((ctx) => {
     const view = ctx.get(editorViewCtx);
     const node = parseHtmlTable(view.state.schema, html);
     if (!node) return;
-    const from = view.state.selection.from;       // 表格插入起点（替换选区后表格从这里开始）
-    let tr = view.state.tr.replaceSelectionWith(node);
-    // 光标落到第一个单元格：from+1 已进入表格节点边界，near(+1) 向前找到首格里的文本位（默认会落到末格，故显式置首）。
-    const $cell = tr.doc.resolve(Math.min(from + 1, tr.doc.content.size));
+    const inserted = insertBoundaryNode(view.state, node);
+    let tr = inserted.tr;
+    // 光标落到第一个单元格：nodePos+1 已进入表格节点边界，near(+1) 向前找到首格里的文本位。
+    const $cell = tr.doc.resolve(Math.min(inserted.nodePos + 1, tr.doc.content.size));
     tr = tr.setSelection(Selection.near($cell, 1)).scrollIntoView();
     view.dispatch(tr);
     view.focus();
@@ -2487,10 +4598,22 @@ export function insertTable(html: string) {
   focusEditor();
 }
 
-export function executeCommand(command: string) {
+export function executeCommand(command: string, preserveSelection = false) {
+  if (sourceMode && sourceView) flushSourceComposition(sourceView);
   if (!editorInstance) return;
-  // Formatting commands target the WYSIWYG editor; ignore them in source mode.
-  if (sourceMode) return;
+  if (command === 'openLink' && proseView) {
+    const link = getContextLink(proseView.state);
+    if (link) followEditorLink(link.href);
+    return;
+  }
+  // 源码排版走 CM 文本事务，与键盘输入共用历史、保存和选区；不修改隐藏的 PM 文档。
+  if (sourceMode) {
+    if (command === 'undo') runSourceHistory(undo);
+    else if (command === 'redo') runSourceHistory(redo);
+    else if (command === 'insertTable') notify('host.shortcut', { action: 'insertTable' });
+    else if (sourceView) runSourceFormat(sourceView, command);
+    return;
+  }
 
   // Copy/cut must read the *current* selection. ProseMirror keeps the selection in
   // its state even after the menu click blurs the editor, so we read it directly.
@@ -2507,34 +4630,132 @@ export function executeCommand(command: string) {
     // 仅当编辑器已失焦（菜单点击会 blur WebView 并清掉选区）才恢复上次选区；
     // 键盘快捷键触发时编辑器仍有焦点、选区是实时正确的，绝不能用（可能过期的）lastSelection 覆盖它
     // ——否则在代码块附近会把光标错误地拉回上一个代码块/导致命令落在错误位置（用户反馈 #7）。
-    if (!editorFocused) restoreSelectionAndFocus();
+    if (!editorFocused && !preserveSelection) restoreSelectionAndFocus();
     else focusEditor();
   } else {
     focusEditor();
   }
 
-  // 行内代码（原子节点）：无选区 → 插入空代码节点并打开编辑框（对标行内公式）；
-  // 有选区 → 把选中文本包成一个行内代码节点（渲染态，光标落其后）。
-  if (command === 'inlineCode') {
+  // 格式化与“把当前行变成某结构”的命令需要 inline 上下文；块边缘先落成空文本行，
+  // 再复用原命令，避免快捷键在顶层结构位置插入非法文本。
+  // 块前与完整块选择应把块本身包入列表，不能先物化为块外空段。
+  if (['bulletList', 'orderedList', 'taskList'].includes(command)) {
+    let wrapped = false;
+    editorInstance.action(ctx => {
+      const view = ctx.get(editorViewCtx), state = view.state;
+      const selection = state.selection;
+      const kind = command === 'orderedList' ? 'ordered' : command === 'taskList' ? 'task' : 'bullet';
+      if (convertCurrentListType(view, kind) || wrapSelectedBlocksInList(view, kind)) { wrapped = true; return; }
+      const edge = selection instanceof BlockEdgeSelection ? selection : null;
+      const selected = edge ? null : singleSelectedBoundaryBlock(state);
+      const edgeNode = edge ? (edge.side < 0 ? edge.$from.nodeAfter : edge.$from.nodeBefore) : null;
+      const target = selected ?? (edge && edgeNode && isBoundaryBlock(edgeNode)
+        ? { pos: edge.head - (edge.side > 0 ? edgeNode.nodeSize : 0), node: edgeNode } : null);
+      if (!target) return;
+      const $pos = state.doc.resolve(target.pos);
+      if (listItemContextAt($pos)) return;
+      const listType = state.schema.nodes[command === 'orderedList' ? 'ordered_list' : 'bullet_list'];
+      const paragraph = state.schema.nodes.paragraph.create();
+      const item = state.schema.nodes.list_item.create({ checked: command === 'taskList' ? false : null }, [paragraph, target.node]);
+      const list = listType.create({ spread: false }, item);
+      if (!$pos.parent.canReplaceWith($pos.index(), $pos.index() + 1, listType)) return;
+      const tr = state.tr.replaceWith(target.pos, target.pos + target.node.nodeSize, list);
+      const blockPos = target.pos + 2 + paragraph.nodeSize;
+      tr.setSelection(selected
+        ? new BlockRangeSelection(tr.doc.resolve(blockPos), tr.doc.resolve(blockPos + target.node.nodeSize))
+        : createBlockEdgeSelection(tr.doc, blockPos, edge?.side ?? -1)!);
+      view.dispatch(tr.scrollIntoView()); wrapped = true;
+    });
+    if (wrapped) return;
+  }
+
+  if (TEXT_CONTEXT_COMMANDS.has(command)) {
+    editorInstance.action((ctx) => { materializeBlockEdge(ctx.get(editorViewCtx)); });
+  }
+
+  if (command === 'blockquote' && proseView && wrapListLineInBlockquote(proseView)) return;
+
+  if (command === 'link') {
     editorInstance.action((ctx) => {
       const view = ctx.get(editorViewCtx);
-      const { state } = view;
-      const type = state.schema.nodes.inline_code;
-      if (!type) return;
-      const sel = state.selection;
-      if (sel.empty) {
-        insertInlineCode(state, view.dispatch);
-      } else {
-        const text = state.doc.textBetween(sel.from, sel.to, '', '');
-        const node = type.create(null, text ? state.schema.text(text) : null);
-        let tr = state.tr.replaceSelectionWith(node);
-        const after = Math.min(sel.from + node.nodeSize, tr.doc.content.size);
-        tr = tr.setSelection(Selection.near(tr.doc.resolve(after), 1));
-        view.dispatch(tr.scrollIntoView());
-      }
+      insertLinkSource()(view.state, view.dispatch);
       view.focus();
     });
     return;
+  }
+
+  if (['htmlSub', 'htmlSup', 'htmlMark', 'htmlUnderline'].includes(command)) {
+    const tag = ({ htmlSub: 'sub', htmlSup: 'sup', htmlMark: 'mark', htmlUnderline: 'u' } as Record<string, string>)[command];
+    editorInstance.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const { selection, doc } = view.state;
+      if (!(selection instanceof TextSelection) || !selection.$from.sameParent(selection.$to)) return;
+      const content = selection.empty ? '文本' : doc.textBetween(selection.from, selection.to, '', '');
+      // 简单 mark 的正文已由 Markdown 文字协议处理，不能再 HTML 实体转义而显示出 &amp; 字面量。
+      const escaped = tag === 'mark' ? content : content.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const tr = view.state.tr.insertText(`<${tag}>${escaped}</${tag}>`, selection.from, selection.to);
+      tr.setSelection(TextSelection.create(tr.doc, selection.from + tag.length + 2, selection.from + tag.length + 2 + escaped.length));
+      view.dispatch(tr.scrollIntoView());
+      view.focus();
+    });
+    return;
+  }
+
+  if (command === 'hr') {
+    editorInstance.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const inserted = insertBoundaryNode(view.state, view.state.schema.nodes.hr.create());
+      const edge = createBlockEdgeSelection(inserted.tr.doc, inserted.nodePos, 1);
+      if (edge) inserted.tr.setSelection(edge);
+      view.dispatch(inserted.tr.scrollIntoView());
+      view.focus();
+    });
+    return;
+  }
+
+  // 已迁移的行内源码元素直接插入/包裹真实定界符；mark 只负责 Markdown 往返和视觉渲染。
+  if (command === 'inlineCode' || command === 'bold' || command === 'italic' || command === 'strikethrough') {
+    editorInstance.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const kind = command === 'bold'
+        ? 'strong'
+        : command === 'italic'
+          ? 'emphasis'
+          : command === 'strikethrough'
+            ? 'strikethrough'
+            : 'code';
+      insertInlineSource(kind)(view.state, view.dispatch);
+      view.focus();
+    });
+    return;
+  }
+
+  // commonmark 的 codeBlock 命令本质是 setBlockType；列表项首段必须保持 paragraph，直接转换会失败。
+  // 列表内改为“空标记段 + code_block”，仍属于同一个 list_item；顶层继续复用 Milkdown 原生命令。
+  if (command === 'codeBlock') {
+    let handled = false;
+    editorInstance.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      handled = replaceCurrentTextblockWithCodeBlock(view);
+    });
+    if (handled) return;
+  }
+
+  // 已有列表原地转换类型；再次执行当前类型去掉当前层外壳并保留选区。
+  // 新建有序列表由结构层续接前一列表序号，并处理“正文 + 子列表 + 正文”的重新包裹。
+  if (command === 'bulletList' || command === 'orderedList' || command === 'taskList') {
+    let converted = false;
+    editorInstance.action((ctx) => {
+      const view = ctx.get(editorViewCtx);
+      const kind = command === 'orderedList'
+        ? 'ordered'
+        : command === 'taskList'
+          ? 'task'
+          : 'bullet';
+      converted = convertCurrentListType(view, kind) ||
+        (kind === 'ordered' && wrapSelectionInOrderedList(view));
+    });
+    if (converted) return;
   }
 
   // Milkdown command via .run() (set after editor.create())
@@ -2545,7 +4766,9 @@ export function executeCommand(command: string) {
     } catch (e) {
       console.warn(`Milkdown command '${command}' failed:`, e);
     }
-    focusEditor();
+    // 代码块 NodeView 会把 PM 选区映射进内部 CodeMirror 并自行聚焦；此处若再聚焦
+    // 外层 ProseMirror，会立刻夺走第一行光标，并触发浏览器把视口滚回外层选区。
+    if (command !== 'codeBlock') focusEditor();
     return;
   }
 
@@ -2557,10 +4780,10 @@ export function executeCommand(command: string) {
 
       switch (command) {
         case 'selectAll':
-          selectAll(state, dispatch);
+          dispatch(state.tr.setSelection(new AllSelection(state.doc)));
           break;
         case 'mathInline':
-          insertMathInline(state, dispatch);
+          insertInlineSource('math')(state, dispatch);
           break;
         case 'mathBlock':
           insertMathBlock(state, dispatch);
@@ -2572,14 +4795,11 @@ export function executeCommand(command: string) {
           insertDetailsBlock(state, dispatch);
           break;
         case 'paste':
-          navigator.clipboard.readText().then(text => {
-            if (!text || !editorInstance) return;
-            editorInstance.action((ctx2) => {
-              const v = ctx2.get(editorViewCtx);
-              v.dispatch(v.state.tr.insertText(text).scrollIntoView());
-              v.focus();
-            });
-          }).catch(() => {});
+          void pasteEditorClipboard(view);
+          break;
+        case 'pastePlain':
+        case 'pasteMarkdown':
+          void pasteEditorClipboard(view, false, command);
           break;
         default:
           console.warn(`Unknown command: ${command}`);
@@ -2601,20 +4821,41 @@ function handleClipboard(command: 'copy' | 'cut') {
       const { state } = view;
       const sel = state.selection;
       if (sel.empty) return;
-      const text = state.doc.textBetween(sel.from, sel.to, '\n', '\n');
-      navigator.clipboard.writeText(text).catch(() => {});
-      if (command === 'cut') {
-        view.dispatch(state.tr.deleteSelection().scrollIntoView());
-        view.focus();
-      }
+      runContextClipboard(view, command);
     });
   } catch (e) {
     console.warn(`Clipboard '${command}' failed:`, e);
   }
 }
 
-export function saveNow() {
-  if (!currentRelPath) return;
+// 演示只读取不可变文档，不刷新保存、不切源码模式，也不碰主编辑器选区。
+// 仅供独立导出 WebView：复用语法配置，解析结果不进入编辑器事务或保存历史。
+export function parseExportDocument(markdown: string): ProseNode {
+  if (!editorInstance) throw new Error('导出解析器尚未就绪。');
+  return editorInstance.action(ctx => ctx.get(parserCtx)(normalizeDetailsMarkdownForParsing(markdown))) as ProseNode;
+}
+
+export async function capturePresentation(expectedPath: string) {
+  if (editorLoadPending || !proseView || !currentRelPath ||
+    currentRelPath.replaceAll('\\', '/').toLowerCase() !== expectedPath.replaceAll('\\', '/').toLowerCase()) {
+    throw new Error('笔记正在切换，请加载完成后再开始演示。');
+  }
+  if (!await settleDocumentInput()) throw new Error('请先完成当前输入法输入，再开始演示。');
+  commitPendingSource();
+  const doc = proseView.state.doc;
+  const path = currentRelPath;
+  const { buildPresentationSnapshot } = await import('../presentation/snapshot');
+  return buildPresentationSnapshot(doc, path);
+}
+
+export async function saveNow(expectedPath?: string) {
+  if (!await settleDocumentInput()) throw new Error('请先完成当前输入法输入，再保存。');
+  // 文件搬运必须保存正在操作的那篇笔记，加载/切换中不能把另一个文档的保存当作成功。
+  if (editorLoadPending || (expectedPath && (!currentRelPath ||
+    currentRelPath.replaceAll('\\', '/').toLowerCase() !== expectedPath.replaceAll('\\', '/').toLowerCase()))) {
+    throw new Error('笔记正在切换，请加载完成后再操作。');
+  }
+  if (!currentRelPath || !documentSession) throw new Error('当前没有可保存的文档会话。');
 
   if (debounceTimer) {
     clearTimeout(debounceTimer);
@@ -2622,13 +4863,19 @@ export function saveNow() {
   }
 
   try {
-    const markdown = sourceMode && sourceView
-      ? getSourceDoc(sourceView)
-      : editorInstance?.action(getMarkdown());
-    if (markdown != null) notifyContentChange(currentRelPath, markdown);
+    const snapshot = captureDocumentSession();
+    if (snapshot.relPath && snapshot.session) await request('note.save', snapshot);
   } catch (e) {
     console.warn('Save failed:', e);
+    throw e;
   }
+}
+
+// 宿主新建笔记后聚焦当前可见的编辑器；不滚动、不重建选区或会话。
+export function focusActiveEditor(): void {
+  if (editorLoadPending) return;
+  const dom = sourceMode ? sourceView?.contentDOM : proseView?.dom;
+  dom?.focus({ preventScroll: true });
 }
 
 function focusEditor() {

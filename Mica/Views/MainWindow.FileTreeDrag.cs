@@ -22,6 +22,13 @@ namespace Mica;
 //  • 仅处理本树内部拖拽（_dragRels 非空才接管）；外部（资源管理器）文件拖入暂不支持。
 public sealed partial class MainWindow
 {
+    // 提前解码拖拽预览，避免第一次起拖时等待图片加载。普通目录不伪装成 Markdown 文件。
+    private readonly Microsoft.UI.Xaml.Media.Imaging.BitmapImage _markdownDragPreview = new(new Uri("ms-appx:///Assets/markdown-drag.png"));
+    private readonly Microsoft.UI.Xaml.Media.Imaging.BitmapImage _folderDragPreview = new(new Uri("ms-appx:///Assets/folder-drag.png"));
+
+    private void SetRootDropHighlight(bool active) =>
+        RootRowHighlight.Visibility = active && !_rootSelected ? Visibility.Visible : Visibility.Collapsed;
+
     // 当前正在拖拽的源（相对路径，已收敛成 TopLevelSelection）。拖拽结束（Drop/取消）即清空。
     private List<string> _dragRels = [];
     // 当前高亮的落点行（文件夹本身，或被拖到的文件所在目录的那一行）。
@@ -52,13 +59,13 @@ public sealed partial class MainWindow
 
     // 落点目录的显示名（根目录 / 文件夹名），用于拖拽提示文字。
     private string DropTargetName(string targetDir) =>
-        string.IsNullOrEmpty(targetDir) ? "根目录" : Path.GetFileName(targetDir);
+        string.IsNullOrEmpty(targetDir) ? (CurrentWorkspaceNotebook?.Name ?? _fileService.FolderName ?? "根目录") : Path.GetFileName(targetDir);
 
     // 评估这一落点：可放→(true, "移动到 xxx"/"复制到 xxx")；不可放→(false, 原因文字)。
     private (bool ok, string caption) EvalDrop(string targetDir, bool isCopy)
     {
         if (AnyValidDropTarget(targetDir, isCopy))
-            return (true, (isCopy ? "复制到 " : "移动到 ") + DropTargetName(targetDir));
+            return (true, (_dragRels.Count > 1 ? $"{_dragRels.Count} 项 · " : "") + (isCopy ? "复制到 " : "移动到 ") + DropTargetName(targetDir));
 
         // 整批都不可放，按第一项给出原因（最常见是单项拖拽）。
         var r = _dragRels[0];
@@ -92,12 +99,13 @@ public sealed partial class MainWindow
     private async Task HandleExternalDropAsync(DragEventArgs e, string targetDir)
     {
         var deferral = e.GetDeferral();
+        var targetRoot = _fileService.CurrentFolder;
         try
         {
             var items = await e.DataView.GetStorageItemsAsync();
             SetDropTarget(null);
-            RootRowHighlight.Visibility = Visibility.Collapsed;
-            await ImportExternalItemsAsync(items, targetDir);
+            SetRootDropHighlight(false);
+            await ImportExternalItemsAsync(items, targetDir, targetRoot);
         }
         catch (Exception ex) { Log.Error(ex, "External drop import failed"); }
         finally { deferral.Complete(); ClearDragState(); }
@@ -105,21 +113,12 @@ public sealed partial class MainWindow
 
     // 把任意外部文件/文件夹复制进当前笔记本 targetDir。复用搬运引擎（srcRoot=源父目录——外部源无 .mica
     // 资产，CarryAssetsAsync 空转）；逐项去重命名，落盘后原地 splice 节点。
-    private async Task ImportExternalItemsAsync(IReadOnlyList<IStorageItem> items, string targetDir)
+    private async Task ImportExternalItemsAsync(IReadOnlyList<IStorageItem> items, string targetDir, string? targetRoot)
     {
-        if (items.Count == 0 || _fileService.CurrentFolder is null) return;
-        targetDir = (targetDir ?? "").Replace('\\', '/').Trim('/');
-        foreach (var item in items)
-        {
-            var srcAbs = item.Path;
-            if (string.IsNullOrEmpty(srcAbs)) continue;            // 虚拟项（无文件系统路径）跳过
-            var srcRoot = Path.GetDirectoryName(srcAbs);
-            if (string.IsNullOrEmpty(srcRoot)) continue;
-            string destRel;
-            try { destRel = await _fileService.TransferEntryAsync(srcAbs, srcRoot, targetDir, isCopy: true); }
-            catch (Exception ex) { Log.Error(ex, "External import failed: {Src} -> {Dir}", srcAbs, targetDir); continue; }
-            InsertNewEntry(targetDir, destRel);
-        }
+        if (targetRoot == null) return;
+        var entries = items.Where(i => !string.IsNullOrEmpty(i.Path))
+            .Select(i => new FileClipboardEntry(Path.GetFullPath(i.Path), ResolveTransferSourceRoot(i.Path, targetRoot))).ToList();
+        await TransferFilesAsync(entries, targetRoot, targetDir, isCopy: true);
     }
 
     // --- 起拖 ---
@@ -140,6 +139,9 @@ public sealed partial class MainWindow
         args.Data.RequestedOperation = DataPackageOperation.Move | DataPackageOperation.Copy;
         // 放点文本占位防止 DragStarting 取消（内部拖拽只读 _dragRels，不依赖剪贴板内容）。
         args.Data.SetText(string.Join(Environment.NewLine, _dragRels));
+        args.DragUI.SetContentFromBitmapImage(
+            dragged.All(n => n.IsDirectory) ? _folderDragPreview : _markdownDragPreview,
+            new Windows.Foundation.Point(16, 12));
         StartAutoScroll();
     }
 
@@ -241,7 +243,7 @@ public sealed partial class MainWindow
             {
                 e.Handled = true;
                 ApplyDropCaption(e, true, "复制到 " + DropTargetName(""), isCopy: true);
-                RootRowHighlight.Visibility = Visibility.Visible;
+                SetRootDropHighlight(true);
             }
             return;
         }
@@ -250,17 +252,17 @@ public sealed partial class MainWindow
         var copy = IsKeyDown(VirtualKey.Control);
         var (ok, caption) = EvalDrop("", copy);
         ApplyDropCaption(e, ok, caption, copy);
-        RootRowHighlight.Visibility = ok ? Visibility.Visible : Visibility.Collapsed;
+        SetRootDropHighlight(ok);
         SetDropTarget(null);
     }
 
     private void RootRow_DragLeave(object sender, DragEventArgs e) =>
-        RootRowHighlight.Visibility = Visibility.Collapsed;
+        SetRootDropHighlight(false);
 
     private async void RootRow_Drop(object sender, DragEventArgs e)
     {
         e.Handled = true;
-        RootRowHighlight.Visibility = Visibility.Collapsed;
+        SetRootDropHighlight(false);
         if (_dragRels.Count == 0)
         {
             if (IsExternalDrag(e)) await HandleExternalDropAsync(e, "");
@@ -314,7 +316,7 @@ public sealed partial class MainWindow
     {
         _dragRels = [];
         SetDropTarget(null); // 连带清高亮 + 停悬停展开
-        RootRowHighlight.Visibility = Visibility.Collapsed;
+        SetRootDropHighlight(false);
         StopAutoScroll();
     }
 

@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.DependencyInjection;
@@ -31,7 +31,7 @@ public sealed partial class MainWindow : Window
     private string _themePref = "System"; // System | Light | Dark
 
     // View navigation history (back/forward in the title bar).
-    private enum ViewKind { Home, Files, Detail, Settings, Maintenance }
+    private enum ViewKind { Home, Files, Starred, Recent, Detail, Settings, Maintenance }
     // NotebookId 对 Maintenance 视图存「逗号分隔的 id 列表」（批量），其余视图存单个 id。
     private readonly record struct ViewState(ViewKind Kind, string? NotebookId);
     private readonly List<ViewState> _history = [];
@@ -48,6 +48,7 @@ public sealed partial class MainWindow : Window
     private string? _pendingActiveFile;
     // Suppresses tab-session persistence during programmatic teardown/restore.
     private bool _suppressTabPersist;
+    private bool _allowWindowClose;
 
     public MainWindow()
     {
@@ -61,6 +62,7 @@ public sealed partial class MainWindow : Window
 
         _ipcRouter = _services.GetRequiredService<IpcRouter>();
         _fileService = _services.GetRequiredService<FileService>();
+        InitializeDocumentSessions();
 
         // 设置页是独立 UserControl（Views/SettingsPage）：它自己即时保存到 SettingsService，
         // 但主题切换/标签关闭按钮/编辑器配置推送/选目录这些跨页副作用做不了，回调到本窗口处理。
@@ -77,6 +79,7 @@ public sealed partial class MainWindow : Window
         NotebookHomeView.DetailRequested += nb => NavigateTo(new ViewState(ViewKind.Detail, nb.Id));
         NotebookHomeView.NewNotebookRequested += () => _ = ShowNotebookFormAsync(null);
         NotebookHomeView.OpenFolderRequested += () => _ = OpenFolderAsync();
+        NotebookHomeView.EditRequested = ShowNotebookFormAsync;
         NotebookHomeView.RenameRequested = RenameNotebookAsync;
         NotebookHomeView.RevealRequested = RevealInExplorer;
         NotebookHomeView.DeleteRequested = DeleteNotebooksAsync;
@@ -97,8 +100,13 @@ public sealed partial class MainWindow : Window
         MaintenanceView.CleanRefRequested += OnCleanRefRequested;
         MaintenanceView.MigrateRequested += OnMigrateRequested;
 
-        // 监听系统剪贴板：外部（资源管理器等）复制新内容时作废 Mica 内部剪贴板，使粘贴用最新一次复制（见 OnSystemClipboardChanged）。
-        Windows.ApplicationModel.DataTransfer.Clipboard.ContentChanged += OnSystemClipboardChanged;
+        Windows.ApplicationModel.DataTransfer.Clipboard.ContentChanged += OnFileClipboardChanged;
+        NotebookHomeView.ExportRequested += nbs => OpenExport(nbs.Select(nb => nb.Path));
+        NotebookDetailView.ExportRequested = nb => OpenExport([nb.Path]);
+        NotebookHomeView.RestoreExportRequested += () => OnRestoreExportClick(this, new RoutedEventArgs());
+        Closed += (_, _) => _exportPanel?.Close();
+        Closed += (_, _) => Windows.ApplicationModel.DataTransfer.Clipboard.ContentChanged -= OnFileClipboardChanged;
+        // 文件剪贴板缓存的有效性在粘贴时核对系统包，不依赖 ContentChanged 事件时序。
 
         // Apply the saved tab close-button mode to the TabView up front (sets
         // CloseButtonOverlayMode so new tabs inherit hover/always behavior).
@@ -110,7 +118,7 @@ public sealed partial class MainWindow : Window
         var hWnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hWnd);
         _appWindow = AppWindow.GetFromWindowId(windowId);
-        _appWindow.Resize(new SizeInt32(1400, 900));
+        _appWindow.Closing += OnAppWindowClosing;
 
         var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "mica.ico");
         if (File.Exists(iconPath))
@@ -125,7 +133,7 @@ public sealed partial class MainWindow : Window
 
         EditorHost.Loaded += OnEditorHostLoaded;
 
-        // 从资源管理器把图片拖进编辑器：宿主侧落盘后经 editor.dropImages 回传 web 在落点插入（见 MainWindow.Image.cs）。
+        // 从资源管理器把图片拖进编辑器：宿主先捕获文档/落点会话，落盘后核对会话再插入（见 MainWindow.Image.cs）。
         EditorHost.ImagesDropped += OnEditorImagesDropped;
 
         // Push the current light/dark palette to the editor once the page is up,
@@ -143,15 +151,19 @@ public sealed partial class MainWindow : Window
                 var active = _pendingActiveFile;
                 _pendingRestoreFiles = null;
                 _pendingActiveFile = null;
-                _ = RestoreTabsAsync(files, active);
+                _ = RestoreThenOpenShellAsync(files, active);
             }
+            else _ = DrainShellRequestsAsync();
         });
         if (Content is FrameworkElement rootElement)
         {
             rootElement.ActualThemeChanged += OnContentActualThemeChanged;
         }
 
-        OutlineList.ItemsSource = _outline;
+        OutlineList.ItemsSource = _visibleOutline;
+        OutlineHierarchyToggle.IsChecked = _settings.OutlineHierarchy;
+        _settings.OutlineLevelsChanged += SyncOutlineLevels;
+        SyncOutlineLevels();
 
         WireZoomAccelerators();
 
@@ -164,9 +176,13 @@ public sealed partial class MainWindow : Window
 
         _fileService.FolderChanged += (_, _) =>
         {
+            var openedFolder = _fileService.CurrentFolder;
+            // 同步保存真实目录树根，不等排队刷新，避免快速退出时丢失最后一次切换。
+            _settings.LastWorkspacePath = openedFolder;
             DispatcherQueue.TryEnqueue(() =>
             {
-                VaultNameText.Text = _settings.ActiveNotebook?.Name ?? _fileService.FolderName ?? "Mica";
+                if (openedFolder is not null) _settings.RecordRecentFolder(openedFolder);
+                VaultNameText.Text = CurrentWorkspaceNotebook?.Name ?? _fileService.FolderName ?? "Mica";
                 UpdateSidebarHeader();
                 UpdateVaultNameVisibility();
                 // The editor is notebook-independent now: switching notebooks rebuilds the
@@ -178,37 +194,43 @@ public sealed partial class MainWindow : Window
             });
         };
 
-        // 外部（资源管理器等）改动当前笔记本目录结构 → 刷新树（已在 FileService 防抖 + 排除自身操作）。
+        // 外部（资源管理器等）改动当前工作区目录结构 → 刷新树（已在 FileService 防抖 + 排除自身操作）。
         // ExternalChanged 在线程池线程触发，须 marshal 回 UI 线程；RefreshTree 保留展开态/定位。
         _fileService.ExternalChanged += (_, _) =>
             DispatcherQueue.TryEnqueue(() => { if (_fileService.CurrentFolder is not null) RefreshTree(); });
 
-        RestoreActiveNotebook();
+        _settings.Notebooks.CollectionChanged += (_, _) =>
+            DispatcherQueue.TryEnqueue(UpdateWorkspaceEmptyState);
+
+        InitializePathShortcuts();
+        RestoreWorkspaceSession();
+        InitializeUpdates();
     }
 
-    // --- Startup / notebook restore ---
+    // --- Startup / workspace session restore ---
 
-    private void RestoreActiveNotebook()
+    private void RestoreWorkspaceSession()
     {
         try
         {
-            var active = _settings.ActiveNotebook;
-            if (_settings.RestoreLastNotebook && active is not null && Directory.Exists(active.Path))
+            var workspace = _settings.LastWorkspacePath;
+            if (!Program.HasInitialRequest && _settings.RestoreLastNotebook && Directory.Exists(workspace))
             {
-                _fileService.OpenFolder(active.Path);
-                NavigateTo(new ViewState(ViewKind.Files, active.Id));
+                _fileService.OpenFolder(workspace!);
+                NavigateTo(new ViewState(ViewKind.Files, CurrentWorkspaceNotebook?.Id));
             }
             else
             {
-                NavigateTo(new ViewState(ViewKind.Home, null)); // land on the home page
+                NavigateTo(new ViewState(Program.HasInitialRequest ? ViewKind.Files : ViewKind.Home, null));
             }
 
             // Reopen the GLOBAL editor session (notebook-independent, absolute paths). Defer
             // until the editor is ready (WebReady); sending editor.load before then is lost.
             // Drop any files deleted since last run.
-            if (_settings.RestoreLastNotebook)
             {
-                var files = _settings.OpenFiles.Where(File.Exists).ToList();
+                // 恢复待处理内容不依赖“恢复上次会话”，包含磁盘上已经删除的原路径。
+                var files = (_settings.RestoreLastNotebook && !Program.HasInitialRequest ? _settings.OpenFiles.Where(File.Exists) : [])
+                    .Concat(DocumentSessions.RecoveryPaths()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 if (files.Count > 0)
                 {
                     var saved = _settings.ActiveFile;
@@ -220,11 +242,10 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Log.Warning(ex, "Failed to restore active notebook");
+            Log.Warning(ex, "Failed to restore workspace session");
             NavigateTo(new ViewState(ViewKind.Home, null));
         }
-        // 初始显隐：若本次没有恢复任何标签，TabItemsChanged 不会触发，需在这里把编辑区收成空状态。
-        // 有标签要恢复时是延迟到 WebReady 才加，加时会触发 TabItemsChanged 再切回来。
+        // 待恢复标签即使尚未创建，也必须显示加载状态；没有待恢复内容才显示空状态。
         UpdateEditorChrome();
     }
 
@@ -237,18 +258,30 @@ public sealed partial class MainWindow : Window
 
         var channel = new WebView2IpcChannel(EditorHost);
         _ipcRouter.AttachChannel(channel);
+        _ipcRouter.Register(new EditorLoadStateHandler((path, session, success) =>
+            DispatcherQueue.TryEnqueue(() => CompleteEditorLoad(path, session, success))));
         _ipcRouter.Register(_services.GetRequiredService<NoteSaveHandler>());
+        _ipcRouter.Register(_services.GetRequiredService<NoteChangedHandler>());
+        _ipcRouter.Register(_services.GetRequiredService<NotebookActivityHandler>());
         _ipcRouter.Register(_services.GetRequiredService<ImageSaveHandler>());
         _ipcRouter.Register(_services.GetRequiredService<ThemeUpdateHandler>());
         _ipcRouter.Register(_services.GetRequiredService<LogHandler>());
         // 外部链接：web 端 Ctrl/Cmd+点击外链 → host.openExternal → 系统默认浏览器打开（无需 UI 线程/窗口）。
         _ipcRouter.Register(_services.GetRequiredService<OpenExternalHandler>());
+        // 相对 Markdown 链接：按当前标签目录解析，并复用现有标签页打开流程。
+        var localLinkHandler = _services.GetRequiredService<OpenLocalLinkHandler>();
+        localLinkHandler.OpenRequested += href => DispatcherQueue.TryEnqueue(async () =>
+            await OpenLocalMarkdownLinkAsync(href));
+        _ipcRouter.Register(localLinkHandler);
 
         // EditorStatsHandler is a singleton so the instance we subscribe to is the
         // same one the router dispatches to (word-count updates from the editor).
         var statsHandler = _services.GetRequiredService<EditorStatsHandler>();
         statsHandler.StatsUpdated += OnEditorStatsUpdated;
         _ipcRouter.Register(statsHandler);
+        var searchHandler = _services.GetRequiredService<EditorSearchHandler>();
+        searchHandler.Updated += (current, total) => DispatcherQueue.TryEnqueue(() => SearchStatus.Text = $"{current} / {total}");
+        _ipcRouter.Register(searchHandler);
 
         // 缩放比例由编辑器上报（Ctrl+滚轮 / Ctrl+Shift+±0）；singleton 保证订阅与分发同实例。
         var zoomHandler = _services.GetRequiredService<EditorZoomHandler>();
@@ -259,11 +292,13 @@ public sealed partial class MainWindow : Window
         // the subscribed instance matches the one the router dispatches to.
         var outlineHandler = _services.GetRequiredService<OutlineHandler>();
         outlineHandler.OutlineUpdated += OnOutlineUpdated;
+        outlineHandler.ActiveHeadingChanged += OnActiveHeadingChanged;
         _ipcRouter.Register(outlineHandler);
 
         // app 级快捷键由 web 端 keydown 捕获后转发（编辑器持有焦点时 XAML accelerator 收不到键）。
         var shortcutHandler = _services.GetRequiredService<ShortcutHandler>();
-        shortcutHandler.ShortcutInvoked += a => DispatcherQueue.TryEnqueue(() => RunShortcut(a));
+        shortcutHandler.ShortcutInvoked += (action, targetGalleryPos) =>
+            DispatcherQueue.TryEnqueue(() => RunShortcut(action, targetGalleryPos));
         _ipcRouter.Register(shortcutHandler);
 
         // 表格右键菜单：web 转发坐标+上下文，宿主弹原生 MenuFlyout（见 MainWindow.Table.cs）。
@@ -277,6 +312,19 @@ public sealed partial class MainWindow : Window
         imageMenuHandler.MenuRequested += info =>
             DispatcherQueue.TryEnqueue(() => ShowImageContextMenu(info));
         _ipcRouter.Register(imageMenuHandler);
+        var codeLanguageHandler = _services.GetRequiredService<CodeLanguageMenuHandler>();
+        codeLanguageHandler.Requested += info => DispatcherQueue.TryEnqueue(() => ShowCodeLanguageMenu(info));
+        _ipcRouter.Register(codeLanguageHandler);
+
+        // 普通文本右键菜单：真正的 CommandBarFlyout；两排图标作为一个独立区域固定在列表顶部。
+        var textMenuHandler = _services.GetRequiredService<TextMenuHandler>();
+        textMenuHandler.MenuRequested += info =>
+            DispatcherQueue.TryEnqueue(() => ShowTextContextMenu(info));
+        _ipcRouter.Register(textMenuHandler);
+        var clipboardHandler = _services.GetRequiredService<EditorClipboardHandler>();
+        clipboardHandler.Requested = EditorClipboardRequestAsync;
+        _ipcRouter.Register(clipboardHandler);
+        _ipcRouter.Register(_services.GetRequiredService<LinkTitleHandler>());
 
         // 图片裁剪：web（右键/浮动条）请求 → 宿主弹 WinUI 裁剪对话框（见 MainWindow.ImageCrop.cs）。
         var imageCropHandler = _services.GetRequiredService<ImageCropHandler>();

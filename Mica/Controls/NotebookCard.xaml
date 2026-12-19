@@ -1,0 +1,48 @@
+<UserControl x:Class="Mica.Controls.NotebookCard"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:controls="using:Mica.Controls" Width="220" Height="220">
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Default">
+                    <!-- 白色半透明纯色直接叠在封面上，不采样或模糊背景。 -->
+                    <SolidColorBrush x:Key="CoverOverlay" Color="#C2FFFFFF"/>
+                    <SolidColorBrush x:Key="CoverText" Color="#FF171717"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="CoverOverlay" Color="{ThemeResource SystemColorWindowColor}"/>
+                    <SolidColorBrush x:Key="CoverText" Color="{ThemeResource SystemColorWindowTextColor}"/>
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+    <!-- 不透明底板阻止页面装饰透入无封面占位。所有预览与实际卡片共用这份布局。 -->
+    <Viewbox Stretch="Uniform">
+    <Grid x:Name="CardSurface" Width="220" Height="220" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}">
+        <!-- 所有层铺满 220 DIP，只由 CardSurface 统一裁剪；不再内缩或重复圆角抗锯齿。 -->
+        <Grid x:Name="CardContent">
+        <Grid x:Name="Placeholder" Background="{ThemeResource AccentFillColorDefaultBrush}">
+            <TextBlock x:Name="Initial" FontSize="56" FontWeight="SemiBold"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+        </Grid>
+        <Canvas x:Name="CoverCanvas" IsHitTestVisible="False">
+            <Image x:Name="CoverImage" Stretch="UniformToFill"/>
+        </Canvas>
+        <Border Background="{ThemeResource CoverOverlay}" VerticalAlignment="Bottom" Padding="12,10">
+            <StackPanel Spacing="4">
+                <TextBlock x:Name="NameText" FontSize="15" FontWeight="SemiBold"
+                           TextTrimming="CharacterEllipsis" Foreground="{ThemeResource CoverText}"/>
+                <TextBlock x:Name="DescriptionText" FontSize="12" TextWrapping="Wrap" MaxLines="2"
+                           TextTrimming="CharacterEllipsis" Foreground="{ThemeResource CoverText}"/>
+                <TextBlock x:Name="CountText" FontSize="12" Margin="0,3,0,0" Foreground="{ThemeResource CoverText}"/>
+            </StackPanel>
+        </Border>
+        <Border x:Name="StateBadge" Background="{ThemeResource CoverOverlay}" Padding="7,4" Margin="8"
+                CornerRadius="4" HorizontalAlignment="Right" VerticalAlignment="Top" MaxWidth="204" Visibility="Collapsed">
+            <controls:NotebookStatusIcons x:Name="StatusIcons" IconForeground="{ThemeResource CoverText}" Opacity="{ThemeResource NotebookStatusIconOpacity}"/>
+        </Border>
+        </Grid>
+    </Grid>
+    </Viewbox>
+</UserControl>

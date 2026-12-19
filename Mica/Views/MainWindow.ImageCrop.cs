@@ -24,7 +24,7 @@ namespace Mica;
 //   「还原全图」靠左、「裁剪/取消」靠右且按钮为正常宽度（内置按钮会等分拉满整宽）。按钮点击置 _cropChoice 后 Hide。
 public sealed partial class MainWindow
 {
-    private async Task ShowImageCropDialogAsync(string abs, string? currentCrop)
+    private async Task ShowImageCropDialogAsync(string abs, string? currentCrop, int? contextId = null)
     {
         if (!InEditorView || string.IsNullOrEmpty(abs)) return;
 
@@ -32,6 +32,14 @@ public sealed partial class MainWindow
         // 格式严格，这类形式会抛异常 → 之前浮动条入口静默失败（右键路径在 ShowImageContextMenu 已规范化故能开）。
         try { abs = Path.GetFullPath(abs); } catch { /* 保留原值再试 */ }
         try { if (!File.Exists(abs)) return; } catch { return; }
+
+        if (contextId == null)
+        {
+            var target = await _ipcRouter.SendRequestAsync("editor.captureImageContext", new { });
+            if (target is not { ValueKind: System.Text.Json.JsonValueKind.Object } value ||
+                !value.TryGetProperty("abs", out var source) || !PathsEqual(source.GetString(), abs)) return;
+            contextId = value.GetProperty("contextId").GetInt32();
+        }
 
         // 取原图自然像素尺寸（裁剪分数相对原图）。**不能**靠「游离 BitmapImage 的 ImageOpened」——未挂可视树的
         // BitmapImage 不解码、ImageOpened 永不触发，await 会永久挂起。改用 BitmapDecoder 直接从文件流读尺寸。
@@ -72,11 +80,11 @@ public sealed partial class MainWindow
         {
             // 选框≈整图 → 视为没裁，存 null（回到干净显示/Markdown）。
             string? cropStr = selector.IsFullImage() ? null : FormatCrop(selector.GetCrop());
-            _ipcRouter.SendNotification("editor.imageOp", new { op = "crop", crop = cropStr });
+            _ipcRouter.SendNotification("editor.imageOp", new { op = "crop", crop = cropStr, contextId });
         }
         else if (_cropChoice == 2)
         {
-            _ipcRouter.SendNotification("editor.imageOp", new { op = "crop", crop = (string?)null }); // 还原全图
+            _ipcRouter.SendNotification("editor.imageOp", new { op = "crop", crop = (string?)null, contextId }); // 还原全图
         }
         // 0 取消：什么都不做。
     }

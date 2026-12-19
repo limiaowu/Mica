@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>Mica</RootNamespace>
@@ -16,6 +17,8 @@
 
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
+    <Content Include="..\build\apply-update.ps1" Link="apply-update.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\markdown-document.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\mica.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
@@ -36,7 +39,7 @@
   </ItemGroup>
 
   <Target Name="BuildEditor" BeforeTargets="BeforeBuild"
-          Condition="Exists('$(MSBuildProjectDirectory)\..\web\package.json')">
+          Condition="'$(SkipEditorBuild)' != 'true' and Exists('$(MSBuildProjectDirectory)\..\web\package.json')">
     <Exec Command="powershell -NonInteractive -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\build\build-editor.ps1&quot;"
           WorkingDirectory="$(MSBuildProjectDirectory)\.." />
   </Target>

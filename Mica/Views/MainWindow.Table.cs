@@ -22,7 +22,7 @@ public sealed partial class MainWindow
     private const int TableMaxCols = 20;
 
     // 插入对话框「记住上一次的选项」：进程内静态，重开对话框沿用上次设置（重置按钮恢复默认）。
-    private static int _tblRows = 3, _tblCols = 3, _tblRadius = 8, _tblBorder = 1;
+    private static int _tblRows = 3, _tblCols = 3, _tblRadius = 0, _tblBorder = 1;
     private static bool _tblHeader = true;
     private static int _tblCellAlign = 0; // 0 左 1 中 2 右
     private static int _tblWidth = 0;     // 0 最大宽度(full) 1 自适应(auto)
@@ -167,7 +167,7 @@ public sealed partial class MainWindow
             bool full = widthCombo.SelectedIndex == 0;
             string preset = PresetKey();
             double bw = NumOr(borderBox.Value, 1, 0, 6);                    // 线宽
-            int radius = (preset is "3line" or "borderless") ? 0 : NumOr(radiusBox.Value, 8, 0, 24); // 三线表/无框线无圆角
+            int radius = (preset is "3line" or "borderless") ? 0 : NumOr(radiusBox.Value, 0, 0, 24); // 三线表/无框线无圆角
             bool hdrOn = headerSwitch.IsOn;
 
             // 整表边框 + 圆角 + 宽度对齐
@@ -342,7 +342,7 @@ public sealed partial class MainWindow
             widthCombo.SelectedIndex = 0;
             tableAlignCombo.SelectedIndex = 1;
             presetCombo.SelectedIndex = 0;
-            radiusBox.Value = 8;
+            radiusBox.Value = 0;
             borderBox.Value = 1;
             ClearLimit();
             SyncTableAlignEnabled();
@@ -482,7 +482,7 @@ public sealed partial class MainWindow
         _tblRows = gRows; _tblCols = gCols; _tblHeader = headerSwitch.IsOn;
         _tblCellAlign = cellAlignCombo.SelectedIndex; _tblWidth = widthCombo.SelectedIndex;
         _tblTableAlign = tableAlignCombo.SelectedIndex; _tblPreset = presetCombo.SelectedIndex;
-        _tblRadius = NumOr(radiusBox.Value, 8, 0, 24); _tblBorder = NumOr(borderBox.Value, 1, 0, 6);
+        _tblRadius = NumOr(radiusBox.Value, 0, 0, 24); _tblBorder = NumOr(borderBox.Value, 1, 0, 6);
 
         string html = BuildTableHtml(
             gRows, gCols, covered, rowSpan, colSpan,
@@ -491,7 +491,7 @@ public sealed partial class MainWindow
             width: widthCombo.SelectedIndex == 1 ? "auto" : "full",
             tableAlign: tableAlignCombo.SelectedIndex switch { 1 => "center", 2 => "right", _ => "left" },
             preset: PresetKey(),
-            radius: NumOr(radiusBox.Value, 8, 0, 24),
+            radius: NumOr(radiusBox.Value, 0, 0, 24),
             border: NumOr(borderBox.Value, 1, 0, 6));
         _ipcRouter.SendNotification("editor.insertTable", new { html });
     }
@@ -569,97 +569,75 @@ public sealed partial class MainWindow
     // 改用 HTML 表格后表头不再强制在第一行（td/th 可混排），故行操作一律安全，不再按 inHeader 隐藏。
     // inHeader 仅保留作未来「表头相关项」的参考，本轮不使用。
     //
-    // 菜单形态 = WinUI 官方 **CommandBarFlyout**（对标 Win11 资源管理器右键菜单）：顶部图标条只放最高频的
-    // 底色/字色（各弹调色板）；其余（合并/拆分/列对齐/插入/移动/复制表格/切换表头/删除）都在下方列表。
-    // 列表里「插入/移动/删除」是否收进子菜单由设置项 TableMenuStyle 决定（0 分组默认 / 1 平铺）。
-    // **图标全用 FontIcon + Segoe 字形（Unicode 码位，源码写 \uXXXX 转义、不写会乱码的 PUA 字符）**——当前是占位
-    // 字形，后续会统一重做（故不追求语义精确，只求尺寸一致、不再用大小不一的自绘 PathIcon）。
+    // 菜单形态 = WinUI 官方 CommandBarFlyout：剪贴板、文本格式、外观、整表设置各一排四项。
+    // 列对齐与行列操作保留文字子菜单，方便悬停选择；合并/拆分共用一个入口。
+    // 插入、移动、删除固定收进子菜单，避免菜单过长。
+    // 通用命令用官方字形；表格专属图标用 EditorMenuIcons.xaml 中统一的 16x16 填充路径。
     private void ShowTableContextMenu(TableMenuHandler.TableMenuInfo info)
     {
         if (!InEditorView) return;
-        _ = info.InHeader;
+        var flyout = CreateEditorContextMenu();
 
-        var flyout = new CommandBarFlyout
+        // ---- 顶部图标组：两排通用命令 + 两排表格命令 ----
+        var icons = new List<AppBarButton>
         {
-            Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft,
-            AlwaysExpanded = true, // 顶部图标条 + 下方列表同时显示，不藏在「⌄」后面
+            EditorAction("剪切 · Ctrl+X", "\uE8C6", () => SendTableOp("menu.cut"), info.HasSelection),
+            EditorAction("复制 · Ctrl+C", "\uE8C8", () => SendTableOp("menu.copy"), info.HasSelection),
+            EditorAction("粘贴 · Ctrl+V", "\uE77F", () => SendTableOp("menu.paste")),
+            EditorAction("全选单元格 / 表格 · Ctrl+A", "\uE8B3", () => SendTableOp("menu.selectAll")),
+            EditorAction("加粗 · Ctrl+B", "\uE8DD", () => SendTableOp("menu.bold"), info.CanFormat),
+            EditorAction("斜体 · Ctrl+I", "\uE8DB", () => SendTableOp("menu.italic"), info.CanFormat),
+            EditorAction("行内代码", Mica.Services.EditorCommandCatalog.CreateIcon("inlineCode"), () => SendTableOp("menu.inlineCode"), info.CanFormat),
+            EditorAction("行内公式", Mica.Services.EditorCommandCatalog.CreateIcon("mathInline"), () => SendTableOp("menu.mathInline"), info.CanFormat),
+            new() { Label = "底色", Icon = AppIcon("\uE790"), Flyout = BuildColorFlyout("cellBg", BgSwatches, asRgba: true, "无填充") },
+            new() { Label = "字色", Icon = MenuIcon("textColor"), Flyout = BuildColorFlyout("cellColor", TextSwatches, asRgba: false, "自动") },
         };
 
-        // ---- 顶部图标条：只放底色/字色（点开弹调色板）----
-        flyout.PrimaryCommands.Add(new AppBarButton { Label = "底色", Icon = AppIcon("\uE790"), Flyout = BuildColorFlyout("cellBg", BgSwatches, asRgba: true, "无填充") });
-        flyout.PrimaryCommands.Add(new AppBarButton { Label = "字色", Icon = AppIcon("\uE70F"), Flyout = BuildColorFlyout("cellColor", TextSwatches, asRgba: false, "自动") });
-
-        // ---- 整表级（2026-06 从浮动工具条迁来）：圆角/线宽/行列数放顶部按钮区——SecondaryCommands 里的
-        // 自定义 Flyout（Slider/NumberBox 面板）会被列表弹出层遮挡、要点两次；放 PrimaryCommands 则像图片菜单一样开得顺。
-        // 圆角/线宽 = 滑块实时预览（同图片，见 BuildTableSliderFlyout）；行列数 = NumberBox。
-        // 「位置」原也在顶部，因顶部太挤已下移到下方列表（它是 MenuFlyout 单选、悬停即展开、无遮挡，放列表没问题）。
-        flyout.PrimaryCommands.Add(new AppBarButton { Label = "圆角", Icon = AppIcon(""), Flyout = BuildTableSliderFlyout("tableRadius", "tablePreviewRadius", 0, 24, info.Radius ?? 8, "圆角 (px)") });
-        flyout.PrimaryCommands.Add(new AppBarButton { Label = "线宽", Icon = AppIcon(""), Flyout = BuildTableSliderFlyout("tableBorder", "tablePreviewBorder", 0, 6, info.Border ?? 1, "线宽 (px)") });
-        // 「行列数」改放下方列表（见下）——测试 ShouldConstrainToRootBounds=false 后自定义 Flyout 在 SecondaryCommands
-        // 里是否还会被遮挡。顶部按钮区现只剩 底色/字色/圆角/线宽 四项。
+        // 外观集中一排，所有参数仍复用原生 Flyout 的预览/提交。
+        icons.Add(new AppBarButton { Label = "圆角", Icon = MenuIcon("radius"), Flyout = BuildTableSliderFlyout("tableRadius", "tablePreviewRadius", 0, 24, info.Radius ?? 0, "圆角 (px)") });
+        icons.Add(new AppBarButton { Label = "边框", Icon = MenuIcon("border"), Flyout = BuildTableSliderFlyout("tableBorder", "tablePreviewBorder", 0, 6, info.Border ?? 1, "线宽 (px)") });
+        icons.Add(new AppBarButton { Label = "行列数", Icon = AppIcon("\uE80A"), Flyout = BuildTableSizeFlyout(info.Rows, info.Cols) });
+        icons.Add(BuildTablePresetSub(info.Preset));
+        icons.Add(BuildReorderToggle(info.ReorderOn));
+        icons.Add(EditorAction("切换表头行", MenuIcon("toggleHeader"), () => SendTableOp("toggleHeader")));
+        AddEditorIconGroup(flyout, icons.ToArray());
 
         // ---- 下方列表（次命令）----
         var sc = flyout.SecondaryCommands;
         void SecSep() => sc.Add(new AppBarSeparator());
+        AddClipboardFormatMenus(sc, command => SendTableOp($"menu.{command}"), info.HasSelection);
+        SecSep();
 
-        // 单元格级常用项：合并/拆分/列对齐
-        sc.Add(SecOp("合并单元格", "mergeCells", AppIcon("\uE73F")));
-        sc.Add(SecOp("拆分单元格", "splitCell", AppIcon("\uE740")));
+        // 合并/拆分保留各自能力守卫，不为补齐一排占用两个图标位。
+        var cells = SubBtn("单元格", MenuIcon("cells"),
+            ("合并单元格", "mergeCells", "\uE73F"), ("拆分单元格", "splitCell", "\uE740"));
+        var cellMenu = (MenuFlyout)cells.Flyout;
+        cellMenu.Items[0].IsEnabled = info.CanMerge;
+        cellMenu.Items[1].IsEnabled = info.CanSplit;
+        cells.IsEnabled = info.CanMerge || info.CanSplit;
+        sc.Add(cells);
         sc.Add(SubBtn("列对齐", AppIcon("\uE8E3"),
             ("左对齐", "alignLeft", "\uE8E4"), ("居中对齐", "alignCenter", "\uE8E3"), ("右对齐", "alignRight", "\uE8E2")));
         SecSep();
 
-        if (_settings.TableMenuStyle == 1)
-        {
-            // 平铺：插入/移动全展开为一级项
-            sc.Add(SecOp("在上方插入行", "addRowBefore", AppIcon("\uE710")));
-            sc.Add(SecOp("在下方插入行", "addRowAfter", AppIcon("\uE710")));
-            sc.Add(SecOp("在左侧插入列", "addColBefore", AppIcon("\uE710")));
-            sc.Add(SecOp("在右侧插入列", "addColAfter", AppIcon("\uE710")));
-            SecSep();
-            sc.Add(SecOp("上移此行", "moveRowUp", AppIcon("\uE70E")));
-            sc.Add(SecOp("下移此行", "moveRowDown", AppIcon("\uE70D")));
-            sc.Add(SecOp("左移此列", "moveColLeft", AppIcon("\uE76B")));
-            sc.Add(SecOp("右移此列", "moveColRight", AppIcon("\uE76C")));
-        }
-        else
-        {
-            // 分组：插入/移动收进子菜单（AppBarButton.Flyout = MenuFlyout），菜单更短
-            sc.Add(SubBtn("插入", AppIcon("\uE710"),
-                ("在上方插入行", "addRowBefore", "\uE710"), ("在下方插入行", "addRowAfter", "\uE710"),
-                ("在左侧插入列", "addColBefore", "\uE710"), ("在右侧插入列", "addColAfter", "\uE710")));
-            sc.Add(SubBtn("移动", AppIcon("\uE8AB"),
-                ("上移此行", "moveRowUp", "\uE70E"), ("下移此行", "moveRowDown", "\uE70D"),
-                ("左移此列", "moveColLeft", "\uE76B"), ("右移此列", "moveColRight", "\uE76C")));
-        }
-        SecSep();
-        sc.Add(SecOp("复制表格", "copyTable", AppIcon("\uE8C8")));
-        sc.Add(SecOp("切换表头行", "toggleHeader", AppIcon("\uE7C1")));
+        // 分组：插入/移动收进子菜单（AppBarButton.Flyout = MenuFlyout），菜单更短
+        sc.Add(SubBtn("插入", AppIcon("\uE710"),
+            ("在上方插入行", "addRowBefore", "\uE710"), ("在下方插入行", "addRowAfter", "\uE710"),
+            ("在左侧插入列", "addColBefore", "\uE710"), ("在右侧插入列", "addColAfter", "\uE710")));
+        sc.Add(SubBtn("移动", AppIcon("\uE759"),
+            ("上移此行", "moveRowUp", "\uE70E"), ("下移此行", "moveRowDown", "\uE70D"),
+            ("左移此列", "moveColLeft", "\uE76B"), ("右移此列", "moveColRight", "\uE76C")));
         SecSep();
 
-        // ---- 整表外观：位置 / 行列数 / 表格样式 / 排序 ----
-        // 位置/表格样式是 MenuFlyout（悬停即展开、无遮挡）；行列数是自定义 Flyout（NumberBox），原放顶部因 SecondaryCommands
-        // 会遮挡，现 ShouldConstrainToRootBounds=false 后挪回列表测试是否还遮。排序改普通按钮（见 BuildReorderToggle）。
+        // 位置保留悬停子菜单；需要点击调参的行列数和样式已移至图标区。
         sc.Add(BuildTablePosButton(info.Pos));    // 位置：整表对齐+占满四选一（单选）
-        sc.Add(new AppBarButton { Label = "行列数", Icon = AppIcon(""), Flyout = BuildTableSizeFlyout(info.Rows, info.Cols) });
-        sc.Add(BuildTablePresetSub(info.Preset)); // 表格样式预设（单选）
-        sc.Add(BuildReorderToggle(info.ReorderOn));
 
         SecSep();
-        if (_settings.TableMenuStyle == 1)
-        {
-            sc.Add(SecOp("删除行", "deleteRow", AppIcon("\uE74D")));
-            sc.Add(SecOp("删除列", "deleteCol", AppIcon("\uE74D")));
-            sc.Add(SecOp("删除表格", "deleteTable", AppIcon("\uE74D")));
-        }
-        else
-        {
-            sc.Add(SubBtn("删除", AppIcon("\uE74D"),
-                ("删除行", "deleteRow", "\uE74D"), ("删除列", "deleteCol", "\uE74D"), ("删除表格", "deleteTable", "\uE74D")));
-        }
+        sc.Add(SubBtn("删除", AppIcon("\uE74D"),
+            ("删除行", "deleteRow", "\uE74D"), ("删除列", "deleteCol", "\uE74D"), ("删除表格", "deleteTable", "\uE74D")));
         // 注：整表对齐 / 样式 / 圆角 / 线宽 / 行列数已从浮动工具条迁回本菜单（浮条下线）；行/列/单元格操作在上方。
 
-        flyout.ShowAt(EditorHost, new FlyoutShowOptions { Position = new Point(info.X, info.Y) });
+        ShowEditorContextMenu(flyout, info.X, info.Y);
     }
 
     // ===== 整表样式菜单项工厂（从浮动工具条迁来）=====
@@ -668,7 +646,7 @@ public sealed partial class MainWindow
     // ToggleMenuFlyoutItem 是各自独立的勾，会显示成「多选」语义不对）。点击发 tablePreset，value=preset 名，普通→空串即 null。
     private AppBarButton BuildTablePresetSub(string current)
     {
-        var b = new AppBarButton { Label = "表格样式", Icon = AppIcon("") };
+        var b = new AppBarButton { Label = "表格样式", Icon = MenuIcon("tablePreset") };
         var mf = Unbounded(new MenuFlyout());
         (string text, string value)[] presets =
         {
@@ -689,7 +667,7 @@ public sealed partial class MainWindow
     // 原 ToggleMenuFlyoutItem 是独立勾、表现为「多选」语义不对）。pos: left/center/right/full。点击发 tablePos*。
     private AppBarButton BuildTablePosButton(string pos)
     {
-        var b = new AppBarButton { Label = "位置", Icon = AppIcon("") };
+        var b = new AppBarButton { Label = "位置", Icon = MenuIcon("tablePosition") };
         var mf = Unbounded(new MenuFlyout());
         (string text, string op, string match)[] items =
         {
@@ -700,7 +678,7 @@ public sealed partial class MainWindow
         };
         foreach (var (text, op, match) in items)
         {
-            var it = new RadioMenuFlyoutItem { Text = text, GroupName = "micaTablePos", IsChecked = pos == match };
+            var it = new RadioMenuFlyoutItem { Text = text, Icon = TableOpIcon(op), GroupName = "micaTablePos", IsChecked = pos == match };
             it.Click += (_, _) => SendTableOp(op);
             mf.Items.Add(it);
         }
@@ -724,13 +702,13 @@ public sealed partial class MainWindow
         return flyout;
     }
 
-    // 「行/列排序」开关（下方列表）：切换行/列拖动重排把手。状态在 web（reorder 控制器），由菜单上下文回填。
+    // 「行/列排序」图标开关：单击切换行/列拖动重排把手，开启时用强调色反馈。
     // **不能用 AppBarToggleButton**——它会让整个 SecondaryCommands 列表预留「勾选指示列」、所有项左移出现一条空白带
     // （图片菜单没 toggle 故无空白）。改用普通 AppBarButton，靠「开启时图标变强调色 + 标签末尾加对勾」表达当前态。
     // 点击发 tableReorderToggle（tableSetup 路由到 toggleTableReorder）。
     private AppBarButton BuildReorderToggle(bool on)
     {
-        var icon = AppIcon(""); // Sort 图标
+        var icon = MenuIcon(on ? "reorderOn" : "reorderOff");
         if (on) icon.Foreground = ResBrush("AccentFillColorDefaultBrush"); // 开启 → 强调色
         var b = new AppBarButton { Label = on ? "行/列排序  ✓" : "行/列排序", Icon = icon };
         b.Click += (_, _) => SendTableOp("tableReorderToggle");
@@ -775,14 +753,6 @@ public sealed partial class MainWindow
 
     // ===== CommandBarFlyout 项工厂 =====
 
-    // 下方列表的一级命令项（带可选图标）。
-    private AppBarButton SecOp(string label, string op, IconElement? icon = null)
-    {
-        var b = new AppBarButton { Label = label, Icon = icon };
-        b.Click += (_, _) => SendTableOp(op);
-        return b;
-    }
-
     // 下方列表的「子菜单」项（AppBarButton.Flyout = MenuFlyout，对标分组模式）。
     private AppBarButton SubBtn(string label, IconElement? icon, params (string text, string op, string glyph)[] items)
     {
@@ -795,13 +765,14 @@ public sealed partial class MainWindow
 
     // 调色板浮出：清除项 + 5 列色块网格；点色块/清除发 editor.tableOp{op,value} 并关闭。
     // asRgba=true（底色）→ value 写 rgba(...)（半透明，明暗自适应）；false（字色）→ value 写 #RRGGBB。
-    private Flyout BuildColorFlyout(string op, Color[] colors, bool asRgba, string clearLabel)
+    private Flyout BuildColorFlyout(string op, Color[] colors, bool asRgba, string clearLabel, Action<string>? apply = null)
     {
         var flyout = Unbounded(new Flyout());
         var panel = new StackPanel { Spacing = 8, Padding = new Thickness(4), Width = 196 };
 
+        void Apply(string value) { if (apply is not null) apply(value); else SendTableOp(op, value); }
         var clearBtn = new Button { Content = clearLabel, HorizontalAlignment = HorizontalAlignment.Stretch };
-        clearBtn.Click += (_, _) => { SendTableOp(op, ""); flyout.Hide(); };
+        clearBtn.Click += (_, _) => { Apply(""); flyout.Hide(); };
         panel.Children.Add(clearBtn);
 
         const int cols = 5;
@@ -824,7 +795,8 @@ public sealed partial class MainWindow
                 BorderThickness = new Thickness(1),
             };
             ToolTipService.SetToolTip(sw, value);
-            sw.Click += (_, _) => { SendTableOp(op, value); flyout.Hide(); };
+            sw.Click += (_, _) => { Apply(value); flyout.Hide(); };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(sw, value);
             Grid.SetRow(sw, r); Grid.SetColumn(sw, c);
             grid.Children.Add(sw);
         }
@@ -874,7 +846,7 @@ public sealed partial class MainWindow
     private MenuFlyoutItem MakeOpItem(string text, string op, string? glyph = null)
     {
         var item = new MenuFlyoutItem { Text = text };
-        if (Glyph(glyph) is { } icon) item.Icon = icon;
+        item.Icon = TableOpIcon(op, Glyph(glyph));
         item.Click += (_, _) => _ipcRouter.SendNotification("editor.tableOp", new { op });
         return item;
     }

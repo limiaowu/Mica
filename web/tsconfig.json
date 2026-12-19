@@ -10,7 +10,7 @@
     "rootDir": "src",
     "sourceMap": true,
     "declaration": false,
-    "lib": ["ES2020", "DOM", "DOM.Iterable"]
+    "lib": ["ES2022", "ES2022.Intl", "DOM", "DOM.Iterable"]
   },
   "include": ["src"]
 }

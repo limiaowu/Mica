@@ -10,7 +10,7 @@
     <Grid x:Name="RootGrid" Background="Transparent" AllowDrop="True">
         <!-- WebView2 renders into its own composited surface, so it can't be clipped
              to rounded corners by a Border CornerRadius (and a Composition geometric
-             clip also failed to take visually). Editor 圆角暂不做，见 CLAUDE.md 远期规划。 -->
+             clip also failed to take visually). -->
         <muxc:WebView2 x:Name="EditorWebView" />
         <ProgressRing x:Name="LoadingRing"
                       IsActive="True"

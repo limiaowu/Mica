@@ -1,6 +1,7 @@
 import type { IpcRequest, IpcResponse, IpcNotification } from './protocol';
 
 type MessageHandler = (params: Record<string, unknown>) => void;
+type RequestHandler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
 
 let nextId = 1;
 const pendingRequests = new Map<number, {
@@ -9,6 +10,7 @@ const pendingRequests = new Map<number, {
   timer: ReturnType<typeof setTimeout>;
 }>();
 const eventHandlers = new Map<string, MessageHandler[]>();
+const requestHandlers = new Map<string, RequestHandler>();
 
 const REQUEST_TIMEOUT_MS = 5000;
 
@@ -35,18 +37,21 @@ if (!window.chrome?.webview) {
 
 // Listen for messages from host
 window.chrome.webview.addEventListener('message', (event: MessageEvent) => {
-  const msg = event.data as IpcResponse | IpcNotification;
+  const msg = event.data as IpcRequest | IpcResponse | IpcNotification;
 
-  if ('id' in msg && typeof msg.id === 'number') {
+  if ('id' in msg && typeof msg.id === 'number' && 'method' in msg && msg.method) {
+    handleHostRequest(msg);
+  } else if ('id' in msg && typeof msg.id === 'number') {
+    const response = msg as IpcResponse;
     // Response to a request we sent
-    const pending = pendingRequests.get(msg.id);
+    const pending = pendingRequests.get(response.id);
     if (pending) {
       clearTimeout(pending.timer);
-      pendingRequests.delete(msg.id);
-      if ('error' in msg && msg.error) {
-        pending.reject(new Error(msg.error.message));
+      pendingRequests.delete(response.id);
+      if ('error' in response && response.error) {
+        pending.reject(new Error(response.error.message));
       } else {
-        pending.resolve(msg.result);
+        pending.resolve(response.result);
       }
     }
   } else if ('method' in msg) {
@@ -60,10 +65,37 @@ window.chrome.webview.addEventListener('message', (event: MessageEvent) => {
   }
 });
 
+async function handleHostRequest(msg: IpcRequest): Promise<void> {
+  const id = msg.id;
+  if (typeof id !== 'number') return;
+
+  const handler = requestHandlers.get(msg.method);
+  if (!handler) {
+    postResponse({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${msg.method}` } });
+    return;
+  }
+
+  try {
+    const result = await handler(msg.params ?? {});
+    postResponse({ jsonrpc: '2.0', id, result });
+  } catch (err) {
+    postResponse({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+    });
+  }
+}
+
+function postResponse(response: IpcResponse): void {
+  window.chrome.webview.postMessage(response);
+}
+
 /** Send a request to host and wait for response */
 export function request<T = unknown>(
   method: string,
-  params?: Record<string, unknown>
+  params?: Record<string, unknown>,
+  timeoutMs = REQUEST_TIMEOUT_MS
 ): Promise<T> {
   const id = nextId++;
   const msg: IpcRequest = { jsonrpc: '2.0', id, method, params };
@@ -71,8 +103,8 @@ export function request<T = unknown>(
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingRequests.delete(id);
-      reject(new Error(`IPC request '${method}' timed out after ${REQUEST_TIMEOUT_MS}ms`));
-    }, REQUEST_TIMEOUT_MS);
+      reject(new Error(`IPC request '${method}' timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
 
     pendingRequests.set(id, {
       resolve: resolve as (value: unknown) => void,
@@ -106,9 +138,19 @@ export function on(method: string, handler: MessageHandler): () => void {
   };
 }
 
+/** Handle a request sent by the host and return a response */
+export function onRequest(method: string, handler: RequestHandler): () => void {
+  requestHandlers.set(method, handler);
+  return () => {
+    if (requestHandlers.get(method) === handler) {
+      requestHandlers.delete(method);
+    }
+  };
+}
+
 /** Notify host that editor content changed (debounce handled by caller) */
-export function notifyContentChange(relPath: string, body: string): void {
-  notify('note.save', { relPath, body });
+export function notifyContentChange(relPath: string, body: string, session: string, edit: number): void {
+  notify('note.save', { relPath, body, session, edit });
 }
 
 /** Push word/character counts to the host status bar */

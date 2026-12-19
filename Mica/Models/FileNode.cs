@@ -14,7 +14,30 @@ public sealed class FileNode : INotifyPropertyChanged
     // there's no flicker.
     public ObservableCollection<FileNode> Children { get; init; } = [];
 
-    public string IconGlyph => IsDirectory ? "\xE8B7" : "\xE8A5";
+    public string IconName => IsDirectory ? (IsNotebook ? "notebook" : "folder")
+        : Path.GetExtension(RelPath).Equals(".md", StringComparison.OrdinalIgnoreCase) ? "markdown" : "document";
+
+    public Visibility FolderIconVisibility => IsDirectory && !IsNotebook ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility CustomIconVisibility => IsDirectory && !IsNotebook ? Visibility.Collapsed : Visibility.Visible;
+
+    public string IconGlyph => IsDirectory ? (IsNotebook ? "\xE8F1" : "\xE8B7") : "\xE8A5";
+
+    // 目录是否已注册为笔记本。普通工作区允许嵌套笔记本，因此该标记按绝对路径逐节点计算。
+    private bool _isNotebook;
+    public bool IsNotebook
+    {
+        get => _isNotebook;
+        set
+        {
+            if (_isNotebook == value) return;
+            _isNotebook = value;
+            OnPropertyChanged(nameof(IsNotebook));
+            OnPropertyChanged(nameof(IconGlyph));
+            OnPropertyChanged(nameof(IconName));
+            OnPropertyChanged(nameof(FolderIconVisibility));
+            OnPropertyChanged(nameof(CustomIconVisibility));
+        }
+    }
 
     // --- 扁平化树渲染（ItemsRepeater）---
     // 树重写后用「扁平模型」：可见行是一个扁平 ObservableCollection，每行带 Depth（层级），
@@ -59,16 +82,27 @@ public sealed class FileNode : INotifyPropertyChanged
             _isActive = value;
             OnPropertyChanged(nameof(IsActive));
             OnPropertyChanged(nameof(ActiveVisibility));
+            OnPropertyChanged(nameof(InactiveVisibility));
         }
     }
 
     // Drives the custom "current file" indicator (left accent bar + subtle rounded bg) in
     // the row template. The indicator is fully decoupled from native TreeView selection
     // (SelectionMode="None"): it only ever marks the open file, never whatever was clicked.
+    public Visibility InactiveVisibility => _isActive ? Visibility.Collapsed : Visibility.Visible;
+
     public Visibility ActiveVisibility => _isActive ? Visibility.Visible : Visibility.Collapsed;
 
     // Multi-selection highlight (P2), independent of IsActive (the open file). A node can be
     // both selected and active. Drives a selection background Border in the row template.
+    // 剪切只改变内容透明度，选择背景仍保持清晰。
+    private bool _isCut;
+    public bool IsCut
+    {
+        get => _isCut;
+        set { if (_isCut == value) return; _isCut = value; OnPropertyChanged(nameof(CutOpacity)); }
+    }
+    public double CutOpacity => _isCut ? 0.4 : 1;
     private bool _isSelected;
     public bool IsSelected
     {
@@ -82,7 +116,7 @@ public sealed class FileNode : INotifyPropertyChanged
         }
     }
 
-    public Visibility SelectionVisibility => _isSelected ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility SelectionVisibility => (_isSelected || _isDropTarget) ? Visibility.Visible : Visibility.Collapsed;
 
     // 鼠标悬停高亮（驱动行模板里一个 {ThemeResource} 底色 Border）。
     // ★为什么不在代码里设 Grid.Background：原先 hover 画刷从 Application.Current.Resources 取，
@@ -119,6 +153,7 @@ public sealed class FileNode : INotifyPropertyChanged
             if (_isDropTarget == value) return;
             _isDropTarget = value;
             OnPropertyChanged(nameof(IsDropTarget));
+            OnPropertyChanged(nameof(SelectionVisibility));
             OnPropertyChanged(nameof(DropTargetVisibility));
         }
     }

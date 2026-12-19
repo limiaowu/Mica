@@ -70,7 +70,7 @@
                             HorizontalAlignment="Center" VerticalAlignment="Center"
                             Visibility="Collapsed">
                     <ProgressRing IsActive="True" Width="40" Height="40"/>
-                    <TextBlock x:Name="LoadingText" Text="正在扫描…" FontSize="13"
+                    <TextBlock x:Name="LoadingText" Text="正在扫描" FontSize="13"
                                HorizontalAlignment="Center"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                 </StackPanel>

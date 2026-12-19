@@ -6,51 +6,130 @@
 // 真正的色值在 styles/editor.css 的 :root / body.dark 里定义，跟随 body.dark 经 CSS 级联
 // 自动明暗切换，无需重建编辑器。想改配色就去 editor.css 调那批 --cm-* 变量。
 import { EditorView, lineNumbers, highlightActiveLine, highlightActiveLineGutter, keymap } from '@codemirror/view';
-import { history, defaultKeymap, historyKeymap, indentWithTab } from '@codemirror/commands';
+import {
+  history,
+  defaultKeymap,
+  historyKeymap,
+  indentWithTab,
+  insertNewlineAndIndent,
+} from '@codemirror/commands';
 import { bracketMatching, indentOnInput, HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { tags as t } from '@lezer/highlight';
 import { Prec } from '@codemirror/state';
 import type { Extension } from '@codemirror/state';
-import { TextSelection } from '@milkdown/prose/state';
 import type { EditorView as PmEditorView } from '@milkdown/prose/view';
+import { AllSelection, TextSelection } from '@milkdown/prose/state';
+import { requestBoundaryBlockDelete, setBlockEdgeSelection } from './core/blockBoundary';
 
-// 代码块位于文档首行时，组件自带的 ArrowUp/ArrowLeft 退出会执行 TextSelection.near(resolve(0),-1)，
-// 落到 doc 顶层（非 inline 容器）——既报 "TextSelection endpoint not pointing into a node with
-// inline content (doc)" 警告，又移不动光标。这里以 Prec.highest 抢先拦截：仅当「代码块是文档首块、
-// 光标在其首行/最前」时，在它前面插入一个空段落并把光标放进去（对标 Typora，与公式块一致）。
-// 其它情况一律 return false，交回组件默认退出逻辑（上方有内容时它本就能正确处理）。
-function escapeToLeadingParagraph(
+function codeBlockPos(view: PmEditorView, cm: EditorView): number | null {
+  let found: number | null = null;
+  view.state.doc.descendants((node, pos) => {
+    if (node.type.name !== 'code_block') return true;
+    const raw = view.nodeDOM(pos);
+    const dom = raw instanceof HTMLElement ? raw : raw?.parentElement;
+    if (dom?.contains(cm.dom)) found = pos;
+    return false;
+  });
+  return found;
+}
+
+// CodeMirror 内部光标抵达首/末边界后，统一退到语义块左/右侧竖光标。
+// 不再由代码块自己插空段；用户继续输入或按 Enter 时，公共块边界层才物化真实文本行。
+function escapeToBlockEdge(
   cm: EditorView,
   getProseView: () => PmEditorView | null,
+  direction: -1 | 1,
   unit: 'line' | 'char',
+  deleteEmpty = false,
 ): boolean {
   const main = cm.state.selection.main;
   if (!main.empty) return false;
-  const atTop = unit === 'line' ? cm.state.doc.lineAt(main.head).from === 0 : main.head === 0;
-  if (!atTop) return false;
+  const atEdge = direction < 0
+    ? unit === 'line'
+      ? cm.moveVertically(main, false).eq(main)
+      : main.head === 0
+    : unit === 'line'
+      ? cm.moveVertically(main, true).eq(main)
+      : main.head === cm.state.doc.length;
+  if (!atEdge) return false;
   const view = getProseView();
   if (!view) return false;
-  // 仅当「文档首块就是代码块」且「触发的正是这个首块的 CM」时才接管。
-  // 不用 posAtDOM（它对 nodeView 内部 DOM 返回的是块内位置 depth=1，判断不出「块前」），
-  // 改用 DOM 包含判断：第一个 .milkdown-code-block 是否含当前 cm.dom。
-  if (view.state.doc.firstChild?.type.name !== 'code_block') return false;
-  const firstBlock = view.dom.querySelector('.milkdown-code-block');
-  if (!firstBlock || !firstBlock.contains(cm.dom)) return false;
-  const paragraph = view.state.schema.nodes.paragraph?.createAndFill();
-  if (!paragraph) return false;
-  const tr = view.state.tr.insert(0, paragraph);          // 在文档最前插入空段落
-  tr.setSelection(TextSelection.create(tr.doc, 1)).scrollIntoView(); // 光标落进新段落
-  view.dispatch(tr);
-  view.focus();
-  return true;
+  const pos = codeBlockPos(view, cm);
+  if (
+    pos != null &&
+    direction < 0 &&
+    unit === 'char' &&
+    deleteEmpty &&
+    cm.state.doc.length === 0
+  ) {
+    return requestBoundaryBlockDelete(view, pos, -1);
+  }
+  // 方向键只负责选区迁移。滚动统一交给编辑器的 scroll policy，避免 CM 与 PM
+  // 同时 scrollIntoView 导致块附近视口逐次下移。
+  return pos != null && setBlockEdgeSelection(view, pos, direction, false);
 }
 
-// 供 buildCodeMirrorExtensions 使用：拦截首行块的向上/向左退出（见上）。
-function leadingEscapeKeymap(getProseView: () => PmEditorView | null): Extension {
+function blockEdgeEscapeKeymap(getProseView: () => PmEditorView | null): Extension {
   return Prec.highest(
     keymap.of([
-      { key: 'ArrowUp', run: (cm) => escapeToLeadingParagraph(cm, getProseView, 'line') },
-      { key: 'ArrowLeft', run: (cm) => escapeToLeadingParagraph(cm, getProseView, 'char') },
+      {
+        key: 'Mod-a',
+        run: (cm) => {
+          const main = cm.state.selection.main;
+          const allCodeSelected =
+            cm.state.selection.ranges.length === 1 &&
+            main.from === 0 &&
+            main.to === cm.state.doc.length;
+          if (!allCodeSelected) {
+            cm.dispatch({ selection: { anchor: 0, head: cm.state.doc.length } });
+            return true;
+          }
+          const view = getProseView();
+          if (!view) return true;
+          view.dispatch(view.state.tr.setSelection(new AllSelection(view.state.doc)));
+          view.focus();
+          return true;
+        },
+      },
+      {
+        key: 'Mod-Enter',
+        run: (cm) => {
+          const view = getProseView();
+          if (!view) return false;
+          const pos = codeBlockPos(view, cm);
+          const block = pos == null ? null : view.state.doc.nodeAt(pos);
+          const paragraph = view.state.schema.nodes.paragraph;
+          if (pos == null || block?.type.name !== 'code_block' || !paragraph) return false;
+          const after = pos + block.nodeSize;
+          const next = view.state.doc.resolve(after).nodeAfter;
+          let tr = view.state.tr;
+          if (!(next?.type.name === 'paragraph' && next.content.size === 0)) {
+            const inserted = paragraph.createAndFill();
+            if (!inserted) return false;
+            tr = tr.insert(after, inserted);
+          }
+          tr = tr.setSelection(TextSelection.create(tr.doc, after + 1));
+          view.dispatch(tr.scrollIntoView());
+          view.focus();
+          return true;
+        },
+      },
+      { key: 'Shift-Enter', run: insertNewlineAndIndent },
+      {
+        key: 'Escape',
+        run: (cm) => {
+          const view = getProseView();
+          if (!view) return false;
+          const pos = codeBlockPos(view, cm);
+          return pos != null && setBlockEdgeSelection(view, pos, 1, false);
+        },
+      },
+      { key: 'ArrowUp', run: (cm) => escapeToBlockEdge(cm, getProseView, -1, 'line') },
+      { key: 'ArrowLeft', run: (cm) => escapeToBlockEdge(cm, getProseView, -1, 'char') },
+      { key: 'ArrowDown', run: (cm) => escapeToBlockEdge(cm, getProseView, 1, 'line') },
+      { key: 'ArrowRight', run: (cm) => escapeToBlockEdge(cm, getProseView, 1, 'char') },
+      { key: 'Backspace', run: (cm) => escapeToBlockEdge(cm, getProseView, -1, 'char', true) },
+      { key: 'Delete', run: (cm) => escapeToBlockEdge(cm, getProseView, 1, 'char') },
     ]),
   );
 }
@@ -81,7 +160,7 @@ const micaCmTheme = EditorView.theme({
   '.cm-scroller': { fontFamily: 'var(--mica-font-mono)', fontSize: '13px', lineHeight: '1.6' },
   '.cm-content': { padding: '6px 0', caretColor: 'var(--cm-fg)' },
   '&.cm-focused': { outline: 'none' },
-  '.cm-gutters': { backgroundColor: 'transparent', border: 'none', color: 'var(--mica-fg-muted)' },
+  '.cm-gutters': { backgroundColor: 'var(--mica-codeblock-bg)', border: 'none', color: 'var(--mica-fg-muted)', zIndex: '3' },
   '.cm-lineNumbers .cm-gutterElement': { padding: '0 8px 0 4px', minWidth: '20px' },
   '.cm-activeLine': { backgroundColor: 'rgba(128,128,128,0.07)' },
   '.cm-activeLineGutter': { backgroundColor: 'rgba(128,128,128,0.07)' },
@@ -90,11 +169,13 @@ const micaCmTheme = EditorView.theme({
   '&:not(.cm-focused) .cm-activeLineGutter': { backgroundColor: 'transparent' },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--cm-fg)' },
   '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'rgba(120,120,120,0.3)' },
+  '&:not(.cm-focused) .cm-selectionBackground': { backgroundColor: 'transparent' },
+  '&:not(.cm-focused) .cm-content ::selection': { backgroundColor: 'transparent' },
   '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': { backgroundColor: 'rgba(120,120,120,0.25)', outline: 'none' },
 });
 
-// 叠加在组件内置扩展（readOnly/drawSelection/退出键位/语言加载）之上。
-// 不重复 drawSelection；内置 keymap 在前、优先级更高，边界导航不会被这里覆盖。
+// 叠加在组件内置扩展（readOnly/drawSelection/语言加载）之上。
+// 不重复 drawSelection；边界键位使用 Prec.highest，必须先于组件自己的退出逻辑执行。
 // 行号是否显示由设置控制（editor.config → showLineNumbers）；因 CodeMirror 实例由组件
 // 管理、不随配置热重建，切换该项需重建编辑器（createEditor 里改设置时会重载当前文档）。
 export function buildCodeMirrorExtensions(
@@ -102,7 +183,7 @@ export function buildCodeMirrorExtensions(
   getProseView: () => PmEditorView | null,
 ): Extension[] {
   return [
-    leadingEscapeKeymap(getProseView), // 首行代码块向上/向左退出时在其前面新建一行（见上）
+    blockEdgeEscapeKeymap(getProseView),
     ...(showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []),
     highlightActiveLine(),
     history(),

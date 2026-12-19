@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -13,12 +13,21 @@ public class OutlineHandler : IIpcHandler
 {
     public string Method => "editor.outline";
 
-    public event Action<IReadOnlyList<OutlineItem>>? OutlineUpdated;
+    public event Action<IReadOnlyList<OutlineItem>, string?>? OutlineUpdated;
+
+    public event Action<int, bool>? ActiveHeadingChanged;
 
     public Task<JsonElement?> HandleAsync(JsonElement? parameters)
     {
         if (parameters is null) return Task.FromResult<JsonElement?>(null);
 
+        if (parameters.Value.TryGetProperty("activeIndex", out var active))
+        {
+            bool follow = !parameters.Value.TryGetProperty("follow", out var followValue) ||
+                followValue.ValueKind != JsonValueKind.False;
+            ActiveHeadingChanged?.Invoke(active.GetInt32(), follow);
+            return Task.FromResult<JsonElement?>(null);
+        }
         var items = new List<OutlineItem>();
         if (parameters.Value.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
         {
@@ -32,7 +41,7 @@ public class OutlineHandler : IIpcHandler
             }
         }
 
-        OutlineUpdated?.Invoke(items);
+        OutlineUpdated?.Invoke(items, parameters.Value.TryGetProperty("document", out var document) ? document.GetString() : null);
         return Task.FromResult<JsonElement?>(null);
     }
 }

@@ -36,6 +36,7 @@ public sealed record IssueRow(string KindLabel, string Note, string Detail,
 public sealed partial class NotebookReportView : UserControl
 {
     private NotebookImageReport? _report;
+    private Flyout? _preview;
 
     public NotebookImageReport? Report => _report;
 
@@ -48,6 +49,7 @@ public sealed partial class NotebookReportView : UserControl
     public NotebookReportView()
     {
         InitializeComponent();
+        Unloaded += (_, _) => _preview?.Hide();
     }
 
     private static readonly (ImageCategory cat, string label)[] CategoryOrder =
@@ -63,6 +65,7 @@ public sealed partial class NotebookReportView : UserControl
 
     public void Show(NotebookImageReport report)
     {
+        _preview?.Hide();
         _report = report;
 
         TitleText.Text = string.IsNullOrEmpty(report.NotebookName) ? "笔记本" : report.NotebookName;
@@ -143,20 +146,69 @@ public sealed partial class NotebookReportView : UserControl
     }
 
     // 未引用图片预览：点行内「预览」按钮才解码一张、弹 Flyout（避免列表常驻缩略图，快速滚动不再闪/卡）。
-    private void OnPreviewOrphan(object sender, RoutedEventArgs e)
+    private async void OnPreviewOrphan(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: OrphanRow row } fe) return;
-        BitmapImage src;
-        try { src = new BitmapImage(new Uri(row.AbsPath)) { DecodePixelWidth = 480 }; }
-        catch { return; }
+        _preview?.Hide();
+        using var cancellation = new CancellationTokenSource();
+        var ct = cancellation.Token;
+        var previewImage = new Image { Stretch = Stretch.Uniform, MaxWidth = 380, MaxHeight = 380 };
         var flyout = new Flyout
         {
-            Content = new Image { Source = src, Stretch = Stretch.Uniform, MaxWidth = 380, MaxHeight = 380 },
-            // 允许超出窗口边界显示（对标顶部笔记本切换的预览卡，不被窗口裁掉/挤小）。
+            Content = new TextBlock { Text = "正在生成预览" },
             ShouldConstrainToRootBounds = false,
             Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Left,
         };
-        flyout.ShowAt(fe);
+        _preview = flyout;
+        void CancelPreview(object? sender, object args) => cancellation.Cancel();
+        flyout.Closed += CancelPreview;
+        flyout.Closed += (_, _) =>
+        {
+            previewImage.Source = null;
+            if (_preview == flyout) _preview = null;
+        };
+        try
+        {
+            flyout.ShowAt(fe);
+            using var bitmap = await ImagePreviewService.DecodeThumbnailAsync(row.AbsPath, 480, ct);
+            ct.ThrowIfCancellationRequested();
+            var source = new SoftwareBitmapSource();
+            await source.SetBitmapAsync(bitmap);
+            if (ct.IsCancellationRequested || _preview != flyout) return;
+            if (!ReferenceEquals(fe.DataContext, row))
+            {
+                flyout.Hide();
+                return;
+            }
+            previewImage.Source = source;
+            flyout.Content = previewImage;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            Serilog.Log.Debug(ex, "无法生成维护页图片预览 {Path}", row.AbsPath);
+            if (!ct.IsCancellationRequested && _preview == flyout)
+                flyout.Content = new TextBlock { Text = "无法预览此图片，可在资源管理器中打开。", TextWrapping = TextWrapping.Wrap };
+        }
+        finally { flyout.Closed -= CancelPreview; }
+    }
+
+    private void ReportViewport_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        // 给正文明确的有限宽度，路径截断不再把长列表反向撑宽。
+        if (ReportBody is not null) ReportBody.Width = Math.Max(0, Math.Min(1040, e.NewSize.Width - 72));
+    }
+
+    private void ReportRow_Prepared(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    {
+        // x:Bind 不自动设置 DataContext；回收后按钮必须操作当前行，不能沿用旧目标。
+        if (args.Element is FrameworkElement element)
+            element.DataContext = sender.ItemsSourceView.GetAt(args.Index);
+    }
+
+    private void ReportRow_Clearing(ItemsRepeater sender, ItemsRepeaterElementClearingEventArgs args)
+    {
+        if (args.Element is FrameworkElement element) element.DataContext = null;
     }
 
     private static IssueRow ToIssueRow(NoteIssue issue)

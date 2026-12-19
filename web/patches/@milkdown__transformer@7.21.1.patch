@@ -1,0 +1,103 @@
+diff --git a/lib/index.js b/lib/index.js
+index 1afa101c8e31f634cd86a1f13f83cace3967556e..4b7967d749c15da2ae87324dbfa740873fc466ed 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -58,16 +58,14 @@ var ParserState = class extends Stack {
+ 	}
+ 	constructor(schema) {
+ 		super();
++		const matchCandidates = Object.values({ ...schema.nodes, ...schema.marks });
+ 		this.#marks = Mark.none;
+ 		this.#hasText = (node) => node.isText;
+ 		this.#maybeMerge = (a, b) => {
+ 			if (this.#hasText(a) && this.#hasText(b) && Mark.sameSet(a.marks, b.marks)) return this.schema.text(a.text + b.text, a.marks);
+ 		};
+ 		this.#matchTarget = (node) => {
+-			const result = Object.values({
+-				...this.schema.nodes,
+-				...this.schema.marks
+-			}).find((x) => {
++			const result = matchCandidates.find((x) => {
+ 				return x.spec.parseMarkdown.match(node);
+ 			});
+ 			if (!result) throw parserMatchError(node);
+@@ -205,12 +203,10 @@ var SerializerState = class extends Stack {
+ 	}
+ 	constructor(schema) {
+ 		super();
++		const matchCandidates = Object.values({ ...schema.nodes, ...schema.marks });
+ 		this.#marks = Mark.none;
+ 		this.#matchTarget = (node) => {
+-			const result = Object.values({
+-				...this.schema.nodes,
+-				...this.schema.marks
+-			}).find((x) => {
++			const result = matchCandidates.find((x) => {
+ 				return x.spec.toMarkdown.match(node);
+ 			});
+ 			if (!result) throw serializerMatchError(node.type);
+diff --git a/src/parser/state.ts b/src/parser/state.ts
+index cc342b4bb920c18665c84c66bbfc231b67177207..c196aa43abd65d277ffc1a7b5da4208661bb32d8 100644
+--- a/src/parser/state.ts
++++ b/src/parser/state.ts
+@@ -29,6 +29,9 @@ export class ParserState extends Stack<Node, ParserStackElement> {
+   /// The schema in current editor.
+   readonly schema: Schema
+ 
++  // Schema is immutable; preserve matcher order without rebuilding this array per node.
++  readonly #matchCandidates: (NodeType | MarkType)[]
++
+   /// @internal
+   #marks: readonly Mark[] = Mark.none
+ 
+@@ -50,6 +53,7 @@ export class ParserState extends Stack<Node, ParserStackElement> {
+   constructor(schema: Schema) {
+     super()
+     this.schema = schema
++    this.#matchCandidates = Object.values({ ...schema.nodes, ...schema.marks })
+   }
+ 
+   /// @internal
+@@ -65,10 +69,7 @@ export class ParserState extends Stack<Node, ParserStackElement> {
+ 
+   /// @internal
+   #matchTarget = (node: MarkdownNode): NodeType | MarkType => {
+-    const result = Object.values({
+-      ...this.schema.nodes,
+-      ...this.schema.marks,
+-    }).find((x): x is NodeType | MarkType => {
++    const result = this.#matchCandidates.find((x): x is NodeType | MarkType => {
+       const spec = x.spec as NodeSchema | MarkSchema
+       return spec.parseMarkdown.match(node)
+     })
+diff --git a/src/serializer/state.ts b/src/serializer/state.ts
+index 5444ff23fb0109fa5e3f05fab466d1078d7a09ce..f54fb5757c0dff1f0e26ee982cd3e34114cb2fde 100644
+--- a/src/serializer/state.ts
++++ b/src/serializer/state.ts
+@@ -36,6 +36,9 @@ export class SerializerState extends Stack<
+   /// Get the schema of state.
+   readonly schema: Schema
+ 
++  // Schema is immutable; preserve matcher order without rebuilding this array per node.
++  readonly #matchCandidates: (NodeType | MarkType)[]
++
+   /// Create a serializer from schema and remark instance.
+   ///
+   /// ```typescript
+@@ -54,14 +57,12 @@ export class SerializerState extends Stack<
+   constructor(schema: Schema) {
+     super()
+     this.schema = schema
++    this.#matchCandidates = Object.values({ ...schema.nodes, ...schema.marks })
+   }
+ 
+   /// @internal
+   #matchTarget = (node: Node | Mark): NodeType | MarkType => {
+-    const result = Object.values({
+-      ...this.schema.nodes,
+-      ...this.schema.marks,
+-    }).find((x): x is NodeType | MarkType => {
++    const result = this.#matchCandidates.find((x): x is NodeType | MarkType => {
+       const spec = x.spec as NodeSchema | MarkSchema
+       return spec.toMarkdown.match(node as Node & Mark)
+     })

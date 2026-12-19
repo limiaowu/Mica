@@ -3,27 +3,55 @@
     x:Class="Mica.Views.NotebookDetailPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Mica.Controls"
     xmlns:models="using:Mica.Models"
     mc:Ignorable="d"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
 
+    <UserControl.Resources>
+        <!-- 静态占比仍使用原生 ProgressBar 的 Value 与辅助功能，仅替换确定值绘制模板。
+             不套默认模板的 ClipRect/动画容器，轨道和填充直接使用同一个完整高度。 -->
+        <Style x:Key="NotebookShareBarStyle" TargetType="ProgressBar">
+            <Setter Property="Height" Value="6"/>
+            <Setter Property="MinHeight" Value="6"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Margin" Value="0,2"/>
+            <Setter Property="IsTabStop" Value="False"/>
+            <Setter Property="Foreground" Value="{ThemeResource ProgressBarForeground}"/>
+            <Setter Property="Background" Value="{ThemeResource ProgressBarBackground}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ProgressBar">
+                        <Grid x:Name="LayoutRoot" Height="6">
+                            <Rectangle Height="6" RadiusX="3" RadiusY="3" Fill="{TemplateBinding Background}"/>
+                            <Rectangle x:Name="DeterminateProgressBarIndicator" Height="6" RadiusX="3" RadiusY="3"
+                                       Fill="{TemplateBinding Foreground}" HorizontalAlignment="Left"/>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
     <!-- 笔记本详情页：封面 + 名称 + 创建时间 + 简介 + 统计，附带 编辑/删除/进入工作区 操作。
          x:Bind 的封面绑定解析到 .cs 里的 _detailNotebook 字段（Show 时 Bindings.Update 刷新）。 -->
-    <ScrollViewer Padding="36,28,36,28" HorizontalScrollMode="Disabled">
+    <Grid SizeChanged="DetailViewport_SizeChanged">
+    <ScrollViewer Padding="36,28,36,28" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
         <!-- 居中、限定最大宽度，避免在宽窗口里拉满。 -->
-        <StackPanel Spacing="22" MaxWidth="760" HorizontalAlignment="Center">
+        <StackPanel x:Name="DetailBody" Spacing="22" Width="720" HorizontalAlignment="Center">
 
             <!-- 顶部：固定方形封面（左）+ 信息列（右）。 -->
-            <Grid ColumnSpacing="24">
+            <Grid x:Name="SummaryGrid" ColumnSpacing="28" RowSpacing="24">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
 
-                <!-- 封面：图片（裁剪填充）或首字母强调色占位；拉伸与信息列同高、底对齐，
-                     MinHeight 给短列兜底；Border 裁到圆角。 -->
-                <Grid Grid.Column="0" Width="280" MinHeight="240" VerticalAlignment="Stretch">
+                <!-- 与管理页共用正方形取景，信息列增长不再改变封面裁切范围。 -->
+                <Grid x:Name="DetailCover" Grid.Column="0" Width="360" Height="360" VerticalAlignment="Top">
                     <Border CornerRadius="12"
                             Background="{ThemeResource AccentFillColorDefaultBrush}"
                             Visibility="{x:Bind _detailNotebook.PlaceholderVisibility, Mode=OneWay}">
@@ -40,39 +68,65 @@
                 </Grid>
 
                 <!-- 信息列：名称+日期、操作、每行一条统计。 -->
-                <StackPanel Grid.Column="1" Spacing="14" VerticalAlignment="Top">
+                <Grid x:Name="DetailSummary" Grid.Column="1" RowSpacing="12" VerticalAlignment="Stretch">
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
                     <StackPanel Spacing="3">
                         <TextBlock x:Name="DetailName" FontSize="24" FontWeight="SemiBold"
                                    TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxLines="2"/>
                         <TextBlock x:Name="DetailCreated" FontSize="12"
                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"/>
+                        <TextBlock x:Name="DetailStatus" FontSize="13" TextWrapping="Wrap" MaxLines="1" TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     </StackPanel>
 
-                    <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Button Click="OnDetailOpenWorkspace" Style="{StaticResource AccentButtonStyle}">
+                    <Grid Grid.Row="1" x:Name="DetailActions" ColumnSpacing="8" RowSpacing="8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                        <Button x:Name="DetailOpenButton" Click="OnDetailOpenWorkspace" Style="{StaticResource AccentButtonStyle}">
                             <StackPanel Orientation="Horizontal" Spacing="6">
-                                <FontIcon Glyph="&#xE8A7;" FontSize="14"/>
-                                <TextBlock Text="进入笔记本"/>
+                                <PathIcon controls:FileIcons.Name="openNotebook" Width="16" Height="16"/>
+                                <TextBlock Text="打开笔记本"/>
                             </StackPanel>
                         </Button>
-                        <Button ToolTipService.ToolTip="更多操作">
+                        <Button x:Name="DetailEditButton" Grid.Column="1" Click="OnDetailEdit">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <IconSourceElement controls:FileIcons.Name="edit" Width="16" Height="16"/>
+                                <TextBlock Text="编辑信息"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="DetailMoreButton" Grid.Column="2" ToolTipService.ToolTip="更多操作">
                             <FontIcon Glyph="&#xE712;" FontSize="14"/>
                             <Button.Flyout>
-                                <MenuFlyout>
-                                    <MenuFlyoutItem Text="编辑信息" Click="OnDetailEdit"/>
-                                    <MenuFlyoutItem Text="移除封面" Click="OnDetailRemoveCover"/>
+                                <MenuFlyout Opening="DetailMore_Opening">
+                                    <MenuFlyoutItem x:Name="DetailStarItem" Text="添加星标" Click="OnDetailStar">
+                                        <MenuFlyoutItem.Icon><IconSourceElement controls:FileIcons.Name="star" Width="16" Height="16"/></MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutItem Text="复制路径" Click="OnDetailCopyPath">
+                                        <MenuFlyoutItem.Icon><PathIcon controls:FileIcons.Name="copyPath" Width="16" Height="16"/></MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutItem x:Name="DetailRemoveCoverItem" Text="移除封面" Click="OnDetailRemoveCover">
+                                        <MenuFlyoutItem.Icon><PathIcon controls:FileIcons.Name="removeCover" Width="16" Height="16"/></MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
                                     <MenuFlyoutSeparator/>
-                                    <MenuFlyoutItem Text="笔记本维护" Click="OnDetailMaintenance"/>
-                                    <MenuFlyoutItem Text="在资源管理器中显示" Click="OnDetailReveal"/>
+                                    <MenuFlyoutItem Text="笔记本维护" Click="OnDetailMaintenance">
+                                        <MenuFlyoutItem.Icon><PathIcon controls:FileIcons.Name="maintainNotebook" Width="16" Height="16"/></MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutItem Text="在资源管理器中显示" Click="OnDetailReveal">
+                                        <MenuFlyoutItem.Icon><IconSourceElement controls:FileIcons.Name="openFolder" Width="16" Height="16"/></MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
                                     <MenuFlyoutSeparator/>
-                                    <MenuFlyoutItem Text="删除" Click="OnDetailDelete"/>
+                                    <MenuFlyoutItem Text="删除" Click="OnDetailDelete">
+                                        <MenuFlyoutItem.Icon><PathIcon controls:FileIcons.Name="deleteNotebook" Width="16" Height="16"/></MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutSeparator/>
+                                    <MenuFlyoutItem Text="导出" Click="OnDetailExport"><MenuFlyoutItem.Icon><PathIcon controls:FileIcons.Name="export" Width="16" Height="16"/></MenuFlyoutItem.Icon></MenuFlyoutItem>
                                 </MenuFlyout>
                             </Button.Flyout>
                         </Button>
-                    </StackPanel>
+                    </Grid>
 
                     <!-- 统计行：每行一条（笔记 / 文件夹 / 上次打开）。 -->
-                    <Border CornerRadius="6" Padding="12,8"
+                    <Border Grid.Row="2" CornerRadius="6" Padding="12,11"
                             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                         <Grid>
@@ -82,7 +136,7 @@
                                        HorizontalAlignment="Right"/>
                         </Grid>
                     </Border>
-                    <Border CornerRadius="6" Padding="12,8"
+                    <Border Grid.Row="3" CornerRadius="6" Padding="12,11"
                             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                         <Grid>
@@ -92,7 +146,7 @@
                                        HorizontalAlignment="Right"/>
                         </Grid>
                     </Border>
-                    <Border CornerRadius="6" Padding="12,8"
+                    <Border Grid.Row="4" CornerRadius="6" Padding="12,11"
                             Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                         <Grid>
@@ -102,8 +156,72 @@
                                        HorizontalAlignment="Right"/>
                         </Grid>
                     </Border>
-                </StackPanel>
+                    <!-- 顶部标签与图标工具行，路径左对齐，使用与其他数值相同的字号字重。 -->
+                    <Border Grid.Row="5" MinHeight="94" CornerRadius="6" Padding="12,8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                        <Grid RowSpacing="4">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                            <TextBlock Text="位置" FontSize="13" VerticalAlignment="Top" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Right">
+                                <Button Click="OnDetailCopyPath" ToolTipService.ToolTip="复制路径" AutomationProperties.Name="复制路径" Padding="4" MinHeight="24" MinWidth="24">
+                                    <PathIcon controls:FileIcons.Name="copyPath" Width="16" Height="16"/>
+                                </Button>
+                                <Button Click="OnDetailReveal" ToolTipService.ToolTip="在文件资源管理器中打开" AutomationProperties.Name="在文件资源管理器中打开" Padding="4" MinHeight="24" MinWidth="24">
+                                    <IconSourceElement controls:FileIcons.Name="openFolder" Width="16" Height="16"/>
+                                </Button>
+                            </StackPanel>
+                            <TextBlock Grid.Row="1" x:Name="DetailPath" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" IsTextSelectionEnabled="True" Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
+                        </Grid>
+                    </Border>
+                </Grid>
             </Grid>
+
+            <InfoBar x:Name="DetailAvailability" Severity="Warning" IsOpen="False" IsClosable="False" Title="路径不可用"
+                     Message="目录不存在或当前不可访问，可复制原路径后检查。"/>
+            <StackPanel Spacing="10">
+                <Grid>
+                    <TextBlock Text="文件信息" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                        <Button Click="OnDetailMaintenance" ToolTipService.ToolTip="笔记本维护" AutomationProperties.Name="笔记本维护" Padding="6">
+                            <PathIcon controls:FileIcons.Name="maintainNotebook" Width="16" Height="16"/>
+                        </Button>
+                        <Button x:Name="DetailRefreshButton" Click="OnDetailRefresh" ToolTipService.ToolTip="刷新文件信息" AutomationProperties.Name="刷新文件信息" Padding="6">
+                            <FontIcon Glyph="&#xE72C;" FontSize="16"/>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+                <Border CornerRadius="8" Padding="16" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                    <Grid x:Name="FactsGrid" ColumnSpacing="20">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                        <Button x:Name="FactNotes" Background="Transparent" BorderThickness="0" Padding="0" HorizontalContentAlignment="Stretch" HorizontalAlignment="Stretch" ToolTipService.ToolTip="查看正文统计口径">
+                            <Button.Flyout><Flyout><TextBlock x:Name="NoteInfoHint" Text="统计可读取 Markdown 文件的磁盘大小，不含附件。" MaxWidth="300" TextWrapping="Wrap"/></Flyout></Button.Flyout>
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="正文大小" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                <TextBlock x:Name="DetailNoteBytes" FontSize="18"/>
+                                <ProgressBar x:Name="NoteShare" Style="{StaticResource NotebookShareBarStyle}" Maximum="100" Value="0" ToolTipService.ToolTip="正文占已统计文件大小的比例"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="FactAttachments" Grid.Column="1" Background="Transparent" BorderThickness="0" Padding="0" HorizontalContentAlignment="Stretch" HorizontalAlignment="Stretch" ToolTipService.ToolTip="查看附件统计口径">
+                            <Button.Flyout><Flyout><TextBlock x:Name="AttachmentInfoHint" Text="包含附件、其他可见文件及 .mica/assets，不含内部配置。" MaxWidth="300" TextWrapping="Wrap"/></Flyout></Button.Flyout>
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="附件与其他文件" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                <TextBlock x:Name="DetailAttachmentBytes" FontSize="18"/>
+                                <ProgressBar x:Name="AttachmentShare" Style="{StaticResource NotebookShareBarStyle}" Maximum="100" Value="0" ToolTipService.ToolTip="附件与其他文件占已统计文件大小的比例"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="FactModified" Grid.Column="2" Background="Transparent" BorderThickness="0" Padding="0" HorizontalContentAlignment="Stretch" HorizontalAlignment="Stretch" ToolTipService.ToolTip="查看最近修改的统计口径">
+                            <Button.Flyout><Flyout><TextBlock Text="可读取 Markdown 文件的最近修改时间；不代表最后一次在 Mica 中编辑的时间。" MaxWidth="300" TextWrapping="Wrap"/></Flyout></Button.Flyout>
+                            <StackPanel Spacing="6"><TextBlock Text="最近内容修改" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                <TextBlock x:Name="DetailModified" FontSize="16" TextWrapping="Wrap"/></StackPanel>
+                        </Button>
+                    </Grid>
+                </Border>
+            </StackPanel>
+
+            <controls:NotebookActivityCalendar x:Name="ActivityCalendar"/>
 
             <!-- 简介：跨两列下方整行展开。 -->
             <StackPanel Spacing="6">
@@ -117,15 +235,8 @@
                 </Border>
             </StackPanel>
 
-            <!-- 路径 -->
-            <StackPanel Orientation="Horizontal" Spacing="6">
-                <FontIcon Glyph="&#xE8B7;" FontSize="12"
-                          Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                          VerticalAlignment="Center"/>
-                <TextBlock x:Name="DetailPath" FontSize="12"
-                           Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                           TextWrapping="Wrap" VerticalAlignment="Center"/>
-            </StackPanel>
+
         </StackPanel>
     </ScrollViewer>
+    </Grid>
 </UserControl>

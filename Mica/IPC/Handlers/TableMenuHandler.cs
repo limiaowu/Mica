@@ -16,7 +16,8 @@ public class TableMenuHandler : IIpcHandler
     // Pos=整表位置态（left/center/right/full），供「整表对齐」四选一回填高亮。
     public record TableMenuInfo(
         double X, double Y, bool InHeader,
-        int Rows, int Cols, string Preset, int? Radius, int? Border, string Pos, bool ReorderOn);
+        int Rows, int Cols, string Preset, int? Radius, int? Border, string Pos, bool ReorderOn,
+        bool CanMerge, bool CanSplit, bool HasSelection, bool CanUndo, bool CanRedo, bool CanFormat);
 
     public event Action<TableMenuInfo>? MenuRequested;
 
@@ -34,7 +35,11 @@ public class TableMenuHandler : IIpcHandler
         int? border = p.TryGetProperty("border", out var bde) && bde.ValueKind == JsonValueKind.Number ? bde.GetInt32() : null;
         string pos = p.TryGetProperty("pos", out var poe) ? poe.GetString() ?? "left" : "left";
         bool reorderOn = p.TryGetProperty("reorderOn", out var roe) && roe.ValueKind == JsonValueKind.True;
-        MenuRequested?.Invoke(new TableMenuInfo(x, y, inHeader, rows, cols, preset, radius, border, pos, reorderOn));
+        bool canMerge = p.TryGetProperty("canMerge", out var merge) && merge.ValueKind == JsonValueKind.True;
+        bool canSplit = p.TryGetProperty("canSplit", out var split) && split.ValueKind == JsonValueKind.True;
+        bool Flag(string name) => p.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+        MenuRequested?.Invoke(new TableMenuInfo(x, y, inHeader, rows, cols, preset, radius, border, pos, reorderOn, canMerge, canSplit,
+            Flag("hasSelection"), Flag("canUndo"), Flag("canRedo"), Flag("canFormat")));
         return Task.FromResult<JsonElement?>(null);
     }
 }

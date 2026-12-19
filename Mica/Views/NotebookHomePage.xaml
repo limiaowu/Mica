@@ -3,6 +3,7 @@
     x:Class="Mica.Views.NotebookHomePage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Mica.Controls"
     xmlns:models="using:Mica.Models"
     mc:Ignorable="d"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
@@ -10,35 +11,98 @@
 
     <!-- 笔记本主页：所有笔记本以可拖拽排序的卡片呈现。单击卡片→详情页；双击→设为活动
          工作区；右键→上下文菜单。这些「跨页」动作经事件回调交给 MainWindow（见 .cs）。 -->
+    <UserControl.Resources>
+        <DataTemplate x:Key="LargeCardTemplate" x:DataType="models:Notebook">
+            <controls:NotebookCard Notebook="{Binding}" Margin="6" Tapped="NotebookCard_Tapped"
+                                   DoubleTapped="NotebookCard_DoubleTapped" RightTapped="NotebookCard_RightTapped"/>
+        </DataTemplate>
+        <!-- 小卡片保持正常字号，通过缩略图和紧凑摘要增加一屏容纳量。 -->
+        <DataTemplate x:Key="CompactCardTemplate" x:DataType="models:Notebook">
+            <Grid Width="276" Height="94" Padding="10" Margin="4" ColumnSpacing="12" CornerRadius="8"
+                  Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                  Tapped="NotebookCard_Tapped" DoubleTapped="NotebookCard_DoubleTapped" RightTapped="NotebookCard_RightTapped">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="72"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid CornerRadius="5" Background="{ThemeResource AccentFillColorDefaultBrush}">
+                    <TextBlock Text="{x:Bind Initial, Mode=OneWay}" FontSize="28" HorizontalAlignment="Center" VerticalAlignment="Center"
+                               Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+                    <Image Source="{x:Bind CoverImage, Mode=OneWay}" Stretch="UniformToFill"/>
+                </Grid>
+                <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                    <TextBlock Text="{x:Bind Name, Mode=OneWay}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Text="{x:Bind CountText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <controls:NotebookStatusIcons Notebook="{Binding}" Opacity="{ThemeResource NotebookStatusIconOpacity}"/>
+                </StackPanel>
+                <ToolTipService.ToolTip><ToolTip Content="{x:Bind Path, Mode=OneWay}"/></ToolTipService.ToolTip>
+            </Grid>
+        </DataTemplate>
+        <DataTemplate x:Key="DetailsTemplate" x:DataType="models:Notebook">
+            <Grid MinWidth="820" Padding="12,10" ColumnSpacing="12" Tapped="NotebookCard_Tapped"
+                  DoubleTapped="NotebookCard_DoubleTapped" RightTapped="NotebookCard_RightTapped">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="2*"/><ColumnDefinition Width="80"/><ColumnDefinition Width="150"/>
+                    <ColumnDefinition Width="160"/><ColumnDefinition Width="3*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{x:Bind Name, Mode=OneWay}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Grid.Column="1" Text="{x:Bind CountText, Mode=OneWay}" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Grid.Column="2" Text="{x:Bind LastOpenedText, Mode=OneWay}" FontSize="12"/>
+                <controls:NotebookStatusIcons Grid.Column="3" Notebook="{Binding}" Opacity="{ThemeResource NotebookStatusIconOpacity}"/>
+                <TextBlock Grid.Column="4" Text="{x:Bind Path, Mode=OneWay}" TextTrimming="CharacterEllipsis"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" ToolTipService.ToolTip="{x:Bind Path, Mode=OneWay}"/>
+            </Grid>
+        </DataTemplate>
+    </UserControl.Resources>
     <Grid>
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0" Margin="28,24,28,12">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-
-            <TextBlock Grid.Column="0" Text="笔记本" FontSize="28" FontWeight="SemiBold"
-                       VerticalAlignment="Center"/>
-
-            <!-- 图标工具栏（悬停提示）。全选/删除仅在多选开启时出现。 -->
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4"
+        <TextBlock Grid.Row="0" Text="笔记本" FontSize="28" FontWeight="SemiBold" Margin="28,24,28,16"/>
+        <!-- 固定入口宽度，留白交给中间列；窄窗口仍保持同一行。 -->
+        <ScrollViewer Grid.Row="1" Margin="28,0,28,16" HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto"
+                      VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled" SizeChanged="Toolbar_SizeChanged">
+            <Grid x:Name="ToolbarLayout" Width="920" ColumnSpacing="8">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBox x:Name="SearchBox" Width="360" PlaceholderText="搜索名称、简介或路径" TextChanged="SearchBox_TextChanged" AutomationProperties.Name="搜索笔记本" VerticalAlignment="Center"/>
+                <DropDownButton x:Name="BrowseOptionsButton" Grid.Column="1" Width="208" VerticalAlignment="Center" AutomationProperties.Name="筛选与显示">
+                    <TextBlock x:Name="BrowseOptionsSummary" Text="创建时间 / 大卡片"/>
+                    <DropDownButton.Flyout>
+                        <MenuFlyout Opening="BrowseOptions_Opening">
+                            <ToggleMenuFlyoutItem x:Name="OnlyStarredItem" Text="只看星标" Click="OnlyStarred_Click"/>
+                            <MenuFlyoutSeparator/>
+                            <RadioMenuFlyoutItem x:Name="CreatedSortItem" Text="创建时间" GroupName="NotebookSort" Tag="0" Click="SortOption_Click"/>
+                            <RadioMenuFlyoutItem x:Name="NameSortItem" Text="名称" GroupName="NotebookSort" Tag="1" Click="SortOption_Click"/>
+                            <RadioMenuFlyoutItem x:Name="RecentSortItem" Text="最近打开" GroupName="NotebookSort" Tag="2" Click="SortOption_Click"/>
+                            <MenuFlyoutSeparator/>
+                            <RadioMenuFlyoutItem x:Name="LargeViewItem" Text="大卡片" GroupName="NotebookView" Tag="0" Click="ViewOption_Click"/>
+                            <RadioMenuFlyoutItem x:Name="CompactViewItem" Text="小卡片" GroupName="NotebookView" Tag="1" Click="ViewOption_Click"/>
+                            <RadioMenuFlyoutItem x:Name="DetailsViewItem" Text="详细信息" GroupName="NotebookView" Tag="2" Click="ViewOption_Click"/>
+                        </MenuFlyout>
+                    </DropDownButton.Flyout>
+                </DropDownButton>
+            <StackPanel x:Name="HeaderActions" Grid.Column="3" HorizontalAlignment="Right" Orientation="Horizontal" Spacing="4"
                         VerticalAlignment="Center">
+                <Button Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Click="OnRefreshNotebooks" ToolTipService.ToolTip="刷新笔记本信息">
+                    <FontIcon Glyph="&#xE72C;" FontSize="15"/>
+                </Button>
+                <Button Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Click="OnExportNotebooks" ToolTipService.ToolTip="导出">
+                    <PathIcon controls:FileIcons.Name="export" Width="16" Height="16"/>
+                </Button>
+                <Button Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Click="OnRestoreExport" ToolTipService.ToolTip="导入">
+                    <PathIcon controls:FileIcons.Name="import" Width="16" Height="16"/>
+                </Button>
                 <Button x:Name="MaintainSelectedButton" Width="36" Height="32" Padding="0"
                         Background="Transparent" BorderThickness="0"
                         Visibility="Collapsed" Click="OnMaintainSelectedNotebooks"
                         ToolTipService.ToolTip="笔记本维护">
-                    <FontIcon Glyph="&#xE90F;" FontSize="15"/>
+                    <PathIcon controls:FileIcons.Name="maintainNotebook" Width="16" Height="16" UseLayoutRounding="True"/>
                 </Button>
                 <Button x:Name="DeleteSelectedButton" Width="36" Height="32" Padding="0"
                         Background="Transparent" BorderThickness="0"
                         Visibility="Collapsed" Click="OnDeleteSelectedNotebooks"
                         ToolTipService.ToolTip="删除所选">
-                    <FontIcon Glyph="&#xE74D;" FontSize="15"/>
+                    <PathIcon controls:FileIcons.Name="deleteNotebook" Width="16" Height="16" UseLayoutRounding="True"/>
                 </Button>
                 <Button x:Name="OpenFolderButton" Width="36" Height="32" Padding="0"
                         Background="Transparent" BorderThickness="0"
@@ -50,7 +114,7 @@
                         Background="Transparent" BorderThickness="0"
                         Click="OnNewNotebookClick"
                         ToolTipService.ToolTip="新建笔记本">
-                    <FontIcon Glyph="&#xE710;" FontSize="15"/>
+                    <PathIcon controls:FileIcons.Name="setNotebook" Width="16" Height="16"/>
                 </Button>
                 <ToggleButton x:Name="MultiSelectToggle" Width="36" Height="32" Padding="0"
                               Background="Transparent" BorderThickness="0"
@@ -59,12 +123,14 @@
                     <FontIcon Glyph="&#xE8B3;" FontSize="15"/>
                 </ToggleButton>
             </StackPanel>
-        </Grid>
-
-        <ScrollViewer Grid.Row="1" Padding="20,0,20,20">
+            </Grid>
+        </ScrollViewer>
+        <Grid Grid.Row="2">
             <Grid>
                 <GridView x:Name="NotebookGrid"
-                          ItemsSource="{x:Bind _settings.Notebooks}"
+                          DragItemsStarting="OnNotebookDragStarting" KeyDown="OnNotebookKeyDown"
+                          ItemsSource="{x:Bind _visibleNotebooks}"
+                          Padding="20,0,20,20" SelectionChanged="OnNotebookSelectionChanged"
                           IsItemClickEnabled="False"
                           SelectionMode="None"
                           CanReorderItems="True"
@@ -73,53 +139,36 @@
                           DragItemsCompleted="NotebookGrid_DragItemsCompleted">
                     <GridView.ItemTemplate>
                         <DataTemplate x:DataType="models:Notebook">
-                            <Grid Width="220" Height="208" Margin="6"
-                                  CornerRadius="8"
-                                  Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                  BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                  BorderThickness="1"
-                                  Tapped="NotebookCard_Tapped"
-                                  DoubleTapped="NotebookCard_DoubleTapped"
-                                  RightTapped="NotebookCard_RightTapped">
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="110"/>
-                                    <RowDefinition Height="*"/>
-                                </Grid.RowDefinitions>
-
-                                <!-- 封面：设了图片就用图片，否则用首字母强调色占位。 -->
-                                <Border Grid.Row="0" CornerRadius="8,8,0,0"
-                                        Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                        Visibility="{x:Bind PlaceholderVisibility, Mode=OneWay}">
-                                    <TextBlock Text="{x:Bind Initial, Mode=OneWay}"
-                                               FontSize="40" FontWeight="SemiBold"
-                                               Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"
-                                               HorizontalAlignment="Center"
-                                               VerticalAlignment="Center"/>
-                                </Border>
-                                <Border Grid.Row="0" CornerRadius="8,8,0,0"
-                                        Visibility="{x:Bind CoverVisibility, Mode=OneWay}">
-                                    <Image Source="{x:Bind CoverImage, Mode=OneWay}"
-                                           Stretch="UniformToFill"/>
-                                </Border>
-
-                                <StackPanel Grid.Row="1" Padding="12,8" Spacing="3">
-                                    <TextBlock Text="{x:Bind Name, Mode=OneWay}"
-                                               FontWeight="SemiBold" FontSize="14"
-                                               TextTrimming="CharacterEllipsis"
-                                               ToolTipService.ToolTip="{x:Bind Path}"/>
-                                    <TextBlock Text="{x:Bind ShortDescription, Mode=OneWay}"
-                                               FontSize="12" Height="32"
-                                               TextWrapping="Wrap"
-                                               TextTrimming="CharacterEllipsis"
-                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                                    <TextBlock Text="{x:Bind CountText, Mode=OneWay}"
-                                               FontSize="12"
-                                               Foreground="{ThemeResource TextFillColorTertiaryBrush}"/>
-                                </StackPanel>
-                            </Grid>
+                            <controls:NotebookCard Notebook="{Binding}" Margin="6"
+                                                   Tapped="NotebookCard_Tapped"
+                                                   DoubleTapped="NotebookCard_DoubleTapped"
+                                                   RightTapped="NotebookCard_RightTapped"/>
                         </DataTemplate>
                     </GridView.ItemTemplate>
                 </GridView>
+
+                <ListView x:Name="NotebookDetails" ItemsSource="{x:Bind _visibleNotebooks}" ItemTemplate="{StaticResource DetailsTemplate}"
+                          DragItemsStarting="OnNotebookDragStarting" KeyDown="OnNotebookKeyDown"
+                          Visibility="Collapsed" SelectionMode="None" Padding="20,0,20,20" SelectionChanged="OnNotebookSelectionChanged"
+                          CanReorderItems="True" AllowDrop="True" CanDragItems="True" DragItemsCompleted="NotebookGrid_DragItemsCompleted"
+                          ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollMode="Enabled">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.Header>
+                        <Grid MinWidth="820" Padding="12,0,12,8" ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="2*"/><ColumnDefinition Width="80"/><ColumnDefinition Width="150"/>
+                                <ColumnDefinition Width="160"/><ColumnDefinition Width="3*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Content="名称" Tag="1" Click="OnColumnSort" HorizontalAlignment="Left"/>
+                            <TextBlock Grid.Column="1" Text="笔记数" VerticalAlignment="Center"/>
+                            <Button Grid.Column="2" Content="上次打开" Tag="2" Click="OnColumnSort" HorizontalAlignment="Left"/>
+                            <TextBlock Grid.Column="3" Text="状态" VerticalAlignment="Center"/>
+                            <TextBlock Grid.Column="4" Text="路径" VerticalAlignment="Center"/>
+                        </Grid>
+                    </ListView.Header>
+                </ListView>
 
                 <!-- 空状态 -->
                 <StackPanel x:Name="NotebookEmptyState"
@@ -127,13 +176,13 @@
                             Spacing="12" Margin="0,80,0,0" Visibility="Collapsed">
                     <FontIcon Glyph="&#xE736;" FontSize="48"
                               Foreground="{ThemeResource TextFillColorTertiaryBrush}"/>
-                    <TextBlock Text="还没有笔记本" FontSize="16"
+                    <TextBlock x:Name="EmptyStateText" Text="还没有笔记本" FontSize="16"
                                HorizontalAlignment="Center"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                     <Button Content="新建笔记本" Click="OnNewNotebookClick"
                             HorizontalAlignment="Center"/>
                 </StackPanel>
             </Grid>
-        </ScrollViewer>
+        </Grid>
     </Grid>
 </UserControl>

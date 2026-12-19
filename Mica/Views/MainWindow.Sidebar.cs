@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.DependencyInjection;
@@ -105,11 +105,13 @@ public sealed partial class MainWindow
     private void ShowSidebarFiles()
     {
         _outlineMode = false;
+        _starredMode = false;
+        _recentMode = false;
+        NavView.SelectedItem = WorkspaceNavItem;
         UpdateSidebarHeader();
         UpdateSidebarToggle();
-        TreeToolbar.Visibility = Visibility.Visible;
-        RootDropRow.Visibility = Visibility.Visible;
-        FileTreeScroller.Visibility = Visibility.Visible;
+        OutlineToolbar.Visibility = Visibility.Collapsed;
+        OutlineSearch.Visibility = Visibility.Collapsed;
         OutlineList.Visibility = Visibility.Collapsed;
         OutlineEmptyState.Visibility = Visibility.Collapsed;
         SetSidebarVisible(true);
@@ -118,6 +120,9 @@ public sealed partial class MainWindow
     private void ShowSidebarOutline()
     {
         _outlineMode = true;
+        _starredMode = false;
+        _recentMode = false;
+        NavView.SelectedItem = WorkspaceNavItem;
         UpdateSidebarHeader();
         UpdateSidebarToggle();
         TreeToolbar.Visibility = Visibility.Collapsed;
@@ -125,17 +130,55 @@ public sealed partial class MainWindow
         FileTreeScroller.Visibility = Visibility.Collapsed;
         SetSidebarVisible(true);
         UpdateOutlineVisibility();
+        FollowCurrentOutlineOnShow();
     }
 
     // 侧栏头部（原路径区+笔记本名）已删（2026-06 美化）。现仅同步树顶「根目录行」的名称——
-    // 笔记本名标题栏已显示，路径不再在侧栏重复。活动笔记本名取不到时退回「工作区」。
+    // 笔记本名标题栏已显示，路径不再在侧栏重复。普通文件夹使用磁盘目录名。
+    private void UpdateRootRowIcon(bool isNotebook)
+    {
+        // 普通文件夹复用树子目录的原生字形；笔记本保留独立矢量图标。
+        RootRowFolderIcon.Visibility = isNotebook ? Visibility.Collapsed : Visibility.Visible;
+        RootRowIcon.Visibility = isNotebook ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void UpdateSidebarHeader()
     {
-        var name = _settings.ActiveNotebook?.Name ?? _fileService.FolderName;
+        var notebook = CurrentWorkspaceNotebook;
+        var name = notebook?.Name ?? _fileService.FolderName;
         RootRowName.Text = string.IsNullOrEmpty(name) ? "工作区" : name;
+        UpdateRootRowIcon(notebook is not null);
         // 悬浮根目录行＝显示笔记本完整路径（名称太长也能看全）。无打开文件夹时不挂 ToolTip。
         ToolTipService.SetToolTip(RootDropRow, _fileService.CurrentFolder);
+        UpdateWorkspaceEmptyState();
     }
+
+    // 没有目录时隐藏无操作对象的树工具，不显示虚假的“工作区”根行。
+    private void UpdateWorkspaceEmptyState()
+    {
+        var hasFolder = _fileService.CurrentFolder is not null;
+        var showTree = !_outlineMode && !_starredMode && !_recentMode && hasFolder;
+        TreeToolbar.Visibility = RootDropRow.Visibility = FileTreeScroller.Visibility =
+            showTree ? Visibility.Visible : Visibility.Collapsed;
+        WorkspaceEmptyState.Visibility = !_outlineMode && !_starredMode && !_recentMode && !hasFolder ? Visibility.Visible : Visibility.Collapsed;
+        OpenNotebookFromEmptyButton.Visibility = _settings.Notebooks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        SidebarDivider.Visibility = !_starredMode && !_recentMode && (_outlineMode || hasFolder) ? Visibility.Visible : Visibility.Collapsed;
+        var shortcuts = _starredMode || _recentMode;
+        PathShortcutsPanel.Visibility = shortcuts ? Visibility.Visible : Visibility.Collapsed;
+        SidebarSelector.Visibility = shortcuts ? Visibility.Collapsed : Visibility.Visible;
+        SidebarShortcutsHeader.Visibility = ShortcutsToolbar.Visibility = shortcuts ? Visibility.Visible : Visibility.Collapsed;
+        SidebarSectionTitle.Text = _recentMode ? "最近打开" : "星标";
+        RecentTools.Visibility = _recentMode ? Visibility.Visible : Visibility.Collapsed;
+        StarredHint.Visibility = _starredMode ? Visibility.Visible : Visibility.Collapsed;
+        ClearRecentButton.Visibility = _recentMode ? Visibility.Visible : Visibility.Collapsed;
+        UpdateEditorChrome();
+    }
+
+    private void OpenNotebookFromEmpty_Click(object sender, RoutedEventArgs e) =>
+        NavigateTo(new ViewState(ViewKind.Home, null));
+
+    private async void NewNotebookFromEmpty_Click(object sender, RoutedEventArgs e) =>
+        await ShowNotebookFormAsync(null);
 
     // Title-bar chrome that's editor-only. Called from every view switch (Show*Internal,
     // FolderChanged, SetSidebarVisible) so the title bar reflects the current surface:
@@ -148,7 +191,8 @@ public sealed partial class MainWindow
     {
         var inEditor = EditorSurface.Visibility == Visibility.Visible;
         MainMenuBar.Visibility = inEditor ? Visibility.Visible : Visibility.Collapsed;
-        var showSwitcher = inEditor && _settings.ActiveNotebook is not null;
+        VaultNameText.Text = CurrentWorkspaceNotebook?.Name ?? _fileService.FolderName ?? "切换工作区";
+        var showSwitcher = inEditor && (_fileService.CurrentFolder is not null || _settings.Notebooks.Count > 0 || _settings.RecentFolders.Count > 0);
         VaultSwitcher.Visibility = showSwitcher ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -167,59 +211,6 @@ public sealed partial class MainWindow
 
     private void AppTitleBar_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateTitleBarRightInset();
 
-    private void UpdateOutlineVisibility()
-    {
-        var hasItems = _outline.Count > 0;
-        OutlineList.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
-        OutlineEmptyState.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
-    }
-
-    private void OnOutlineUpdated(IReadOnlyList<OutlineItem> items)
-    {
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            // 增量更新而非 Clear()+全量重填：后者会把整个 ListView 拆掉重建，导致每打一个字
-            // （大纲随内容变化推送）整列闪一下。逐项 diff，只替换/增删真正变化的行；正文打字时
-            // 标题不变 → 零改动 → 不闪。OutlineItem 不可变，按值（Level/Text/Index）比对。
-            int n = items.Count;
-            for (int i = 0; i < n; i++)
-            {
-                if (i < _outline.Count)
-                {
-                    var cur = _outline[i];
-                    var next = items[i];
-                    if (cur.Level != next.Level || cur.Index != next.Index || cur.Text != next.Text)
-                        _outline[i] = next; // 只触发该行的 Replace，不动其余
-                }
-                else
-                {
-                    _outline.Add(items[i]);
-                }
-            }
-            // 末尾多余的旧项删掉
-            for (int i = _outline.Count - 1; i >= n; i--)
-                _outline.RemoveAt(i);
-
-            if (_outlineMode) UpdateOutlineVisibility();
-        });
-    }
-
-    private void OutlineList_ItemClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is OutlineItem oi)
-            _ipcRouter.SendNotification("editor.scrollTo", new { index = oi.Index });
-    }
-
-    // 大纲右键菜单：目前就一个「关闭大纲」（收起整个侧栏，与目录树「关闭目录树」一致）。
-    private void OutlineList_RightTapped(object sender, RightTappedRoutedEventArgs e)
-    {
-        var anchor = sender as FrameworkElement ?? OutlineList;
-        var flyout = new MenuFlyout();
-        AddMenuItem(flyout, "关闭大纲", GlyphOpenPane, () => SetSidebarVisible(false));
-        flyout.ShowAt(anchor, e.GetPosition(anchor));
-        e.Handled = true;
-    }
-
     private static void RevealInExplorer(string path)
     {
         try
@@ -234,7 +225,7 @@ public sealed partial class MainWindow
 
     // --- Pane search (filename quick-open within the current folder) ---
     // Scope is intentionally just filename-in-current-folder for now; full-text /
-    // cross-project search is a future decision (see CLAUDE.md).
+    // cross-project search is a future decision.
 
     private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
     {
@@ -242,7 +233,7 @@ public sealed partial class MainWindow
         if (_fileService.CurrentFolder is null) { sender.ItemsSource = null; return; }
 
         var query = sender.Text?.Trim() ?? "";
-        var files = FlattenFiles(_fileService.GetTree());
+        var files = FlattenFiles(_treeRoots);
         sender.ItemsSource = query.Length == 0
             ? null
             : files.Where(f => f.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
@@ -265,7 +256,7 @@ public sealed partial class MainWindow
             // Enter pressed without picking a suggestion: open the first match.
             var query = sender.Text?.Trim() ?? "";
             if (query.Length == 0) return;
-            target = FlattenFiles(_fileService.GetTree())
+            target = FlattenFiles(_treeRoots)
                 .FirstOrDefault(f => f.Name.Contains(query, StringComparison.OrdinalIgnoreCase));
         }
         if (target is not null && _fileService.ResolveFullPath(target.RelPath) is { } full)

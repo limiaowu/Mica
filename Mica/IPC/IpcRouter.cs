@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Serilog;
 
@@ -21,7 +22,9 @@ public interface IIpcChannel
 public class IpcRouter
 {
     private readonly Dictionary<string, IIpcHandler> _handlers = new(StringComparer.Ordinal);
+    private readonly Dictionary<int, TaskCompletionSource<JsonElement?>> _pendingRequests = new();
     private IIpcChannel? _channel;
+    private int _nextRequestId;
 
     public void Register(IIpcHandler handler)
     {
@@ -57,6 +60,34 @@ public class IpcRouter
         SendNotification(method, parameters);
     }
 
+    public async Task<JsonElement?> SendRequestAsync(string method, object? parameters, int timeoutMs = 5000)
+    {
+        if (_channel is null) throw new InvalidOperationException("IPC channel is not attached.");
+
+        var id = Interlocked.Increment(ref _nextRequestId);
+        var tcs = new TaskCompletionSource<JsonElement?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_pendingRequests)
+            _pendingRequests[id] = tcs;
+
+        try
+        {
+            var msg = IpcMessage.CreateRequest(id, method, parameters);
+            var json = JsonSerializer.Serialize(msg);
+            _channel.SendMessage(json);
+
+            var completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs));
+            if (completed != tcs.Task)
+                throw new TimeoutException($"IPC request '{method}' timed out after {timeoutMs}ms.");
+
+            return await tcs.Task;
+        }
+        finally
+        {
+            lock (_pendingRequests)
+                _pendingRequests.Remove(id);
+        }
+    }
+
     private async void OnMessageReceived(string json)
     {
         try
@@ -67,6 +98,10 @@ public class IpcRouter
             if (msg.IsRequest)
             {
                 await HandleRequest(msg);
+            }
+            else if (msg.IsResponse)
+            {
+                HandleResponse(msg);
             }
             else if (msg.IsNotification)
             {
@@ -120,6 +155,20 @@ public class IpcRouter
         {
             Log.Error(ex, "IPC notification handler error for method {Method}", method);
         }
+    }
+
+    private void HandleResponse(IpcMessage msg)
+    {
+        var id = msg.Id!.Value;
+        TaskCompletionSource<JsonElement?>? tcs;
+        lock (_pendingRequests)
+            _pendingRequests.TryGetValue(id, out tcs);
+
+        if (tcs is null) return;
+        if (msg.Error is not null)
+            tcs.TrySetException(new InvalidOperationException(msg.Error.Message));
+        else
+            tcs.TrySetResult(msg.Result);
     }
 
     private void SendResponse(IpcMessage response)

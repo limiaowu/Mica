@@ -29,31 +29,38 @@ public sealed partial class MainWindow
     // commands guard on this: their KeyboardAccelerators still fire even when MainMenuBar
     // is Collapsed (WinUI registers accelerators regardless of host visibility), so e.g.
     // Ctrl+N must not create a file while you're on the 笔记本/设置 overlay pages.
-    private bool InEditorView => EditorSurface.Visibility == Visibility.Visible;
+    private bool InEditorView => EditorSurface.Visibility == Visibility.Visible && _exportPanel is null;
 
     // --- Menu: File ---
 
-    private void OnSave(object sender, RoutedEventArgs e)
+    private async void OnSave(object sender, RoutedEventArgs e)
     {
         if (!InEditorView) return;
-        if (EditorTabs.SelectedItem is TabViewItem { Tag: string })
-            _ipcRouter.SendNotification("editor.save", null);
+        if (EditorTabs.SelectedItem is TabViewItem { Tag: string path })
+        {
+            if (_settings.IsDraftPath(path))
+            {
+                await SaveActiveDocumentAsAsync();
+            }
+            else if (await SaveCurrentEditorAsync())
+            {
+                ShowSaveSucceeded(path);
+            }
+        }
     }
 
-    private void OnCloseCurrentTab(object sender, RoutedEventArgs e)
+    private async void OnCloseCurrentTab(object sender, RoutedEventArgs e)
     {
         if (!InEditorView) return;
         if (EditorTabs.SelectedItem is not TabViewItem tab) return;
 
-        EditorTabs.TabItems.Remove(tab);
-        UpdateEditorChrome(); // 标签数变了，刷新编辑区/空状态显隐
-        if (EditorTabs.TabItems.Count == 0)
-            _ipcRouter.SendNotification("editor.load", new { relPath = "", body = "" });
+        await CloseTabAsync(tab);
     }
 
-    private void OnExit(object sender, RoutedEventArgs e)
+    private async void OnExit(object sender, RoutedEventArgs e)
     {
-        Close();
+        if (_documentOperation) return;
+        await RequestWindowCloseAsync();
     }
 
     // --- Menu: Edit / Paragraph / Format (editor commands via IPC) ---
@@ -62,7 +69,10 @@ public sealed partial class MainWindow
     {
         if (!InEditorView) return;
         if (sender is MenuFlyoutItem { Tag: string command })
-            _ipcRouter.SendNotification("editor.command", new { command });
+        {
+            if (command == "colors") _ipcRouter.SendNotification("editor.openColorPicker", new { });
+            else _ipcRouter.SendNotification("editor.command", new { command });
+        }
     }
 
     // --- Menu: View ---
@@ -92,30 +102,42 @@ public sealed partial class MainWindow
         SourceModeMenu.IsChecked = enabled;
         SourceModeToggle.IsChecked = enabled;
         _ipcRouter.SendNotification("editor.toggleSource", new { enabled });
-        // 把焦点交还编辑器：点状态栏开关/菜单项切源码时 OS 焦点在 XAML 控件上，网页内 focus() 画不出光标
-        // （用户反馈「切换后光标消失」）。延后到下一拍——等 web 收到 toggleSource 建好 CM/PM 并 focus 后再抢回 OS 焦点。
-        DispatcherQueue.TryEnqueue(() => EditorHost.FocusEditor());
+        // 模式切换不从 XAML 侧回焦；视口由 web 的单次切换事务独占，避免浏览器追逐旧选区。
     }
 
     // app 级快捷键派发：来自 web 端 keydown 转发（host.shortcut）。编辑器（WebView2）持有焦点时，
     // 顶部菜单的 XAML accelerator 收不到键，故这些键在 web 捕获后转发到这里执行既有逻辑。
     // 焦点不在编辑器时（如目录树），XAML accelerator 本就能触发，web 收不到键、不会重复。
-    private void RunShortcut(string action)
+    private void RunShortcut(string action, int? targetGalleryPos = null)
     {
         if (!InEditorView) return;
         switch (action)
         {
+            case "find": OpenSearch(false); break;
+            case "replace": OpenSearch(true); break;
+            case "findNext":
+                if (SearchPanel.Visibility != Visibility.Visible) OpenSearch(false);
+                else SendSearch("next");
+                break;
+            case "findPrevious":
+                if (SearchPanel.Visibility != Visibility.Visible) OpenSearch(false);
+                else SendSearch("previous");
+                break;
             case "save": OnSave(this, new RoutedEventArgs()); break;
+            case "saveAs": OnSaveAs(this, new RoutedEventArgs()); break;
             case "closeTab": OnCloseCurrentTab(this, new RoutedEventArgs()); break;
-            case "newNote": StartNewNoteAtRoot(); break;
+            case "newNote": _ = CreateDraftNoteAsync(); break;
+            case "openFile": OnOpenFileClick(this, new RoutedEventArgs()); break;
             case "openFolder": _ = OpenFolderAsync(); break;
             case "toggleSidebar": SetSidebarVisible(TreePanel.Visibility != Visibility.Visible); break;
             case "toggleSource": SetSourceMode(!(SourceModeToggle.IsChecked == true)); break;
             case "fullscreen": OnToggleFullscreen(this, new RoutedEventArgs()); break;
+            case "presentation": OnStartPresentation(this, new RoutedEventArgs()); break;
+            case "devTools": OnOpenDevTools(this, new RoutedEventArgs()); break;
             case "insertTable": _ = ShowInsertTableDialogAsync(); break;
-            case "insertImage": _ = InsertImagesFromFilesAsync(); break;
+            case "insertImage": _ = InsertImagesFromFilesAsync(targetGalleryPos); break;
             case "newGallery": InsertEmptyGallery(); break;
-            case "pasteImage": _ = InsertImageFromClipboardAsync(); break;
+            case "pasteImage": _ = InsertImageFromClipboardAsync(targetGalleryPos); break;
         }
     }
 
@@ -160,6 +182,7 @@ public sealed partial class MainWindow
 
     private void OnContentActualThemeChanged(FrameworkElement sender, object args)
     {
+        RefreshFormattingBackgrounds();
         SyncEditorTheme();
         UpdateCaptionButtonColors();
     }
@@ -202,6 +225,7 @@ public sealed partial class MainWindow
     // WebReady 时也推一次。
     private void PushEditorConfig()
     {
+        RefreshFormattingToolbar();
         _ipcRouter.SendNotification("editor.config", new
         {
             fontFamily = _settings.EditorFontFamily,
@@ -209,8 +233,20 @@ public sealed partial class MainWindow
             lineWidth = _settings.EditorLineWidth,
             autoSaveMs = _settings.AutoSaveDebounceMs,
             showLineNumbers = _settings.EditorShowLineNumbers,
+            sourceLineNumberMode = _settings.EditorSourceLineNumberMode == 1 ? "all" : "sparse",
             firstLineIndent = _settings.EditorFirstLineIndent,
+            autoSelectionMenu = _settings.EditorAutoSelectionMenu,
             imageDeleteConfirm = _settings.EditorImageDeleteConfirm,
+            galleryDeleteConfirm = _settings.EditorGalleryDeleteConfirm,
+            blockDeleteConfirm = new
+            {
+                codeBlock = _settings.EditorCodeBlockDeleteConfirm,
+                mathBlock = _settings.EditorMathBlockDeleteConfirm,
+                table = _settings.EditorTableDeleteConfirm,
+                htmlBlock = _settings.EditorHtmlBlockDeleteConfirm,
+                detailsBlock = _settings.EditorDetailsBlockDeleteConfirm,
+                horizontalRule = _settings.EditorHorizontalRuleDeleteConfirm,
+            },
         });
         // 格式菜单的「首行缩进」勾选跟随当前设置（设置页改了也会经此同步）。
         FirstLineIndentMenu.IsChecked = _settings.EditorFirstLineIndent;
@@ -252,15 +288,21 @@ public sealed partial class MainWindow
 
     // --- Word count (pushed from the editor over IPC) ---
 
-    private void OnEditorStatsUpdated(int words, int chars)
+    private void OnEditorStatsUpdated(EditorStatsHandler.Stats stats)
     {
-        DispatcherQueue.TryEnqueue(() =>
-            StatusWordCount.Text = $"{words} 词 · {chars} 字符");
+        DispatcherQueue.TryEnqueue(() => {
+            StatusWordCount.Text = stats.HasSelection
+                ? $"选中 {stats.SelectedWords} 词 · {stats.SelectedChars} 字符 / 全文 {stats.Words} 词 · {stats.Chars} 字符"
+                : $"{stats.Words} 词 · {stats.Chars} 字符";
+            StatsDetails.Text = $"全文\n字符（不含空白）  {stats.Chars:N0}\n字符（含空白）  {stats.CharsWithSpaces:N0}\n汉字  {stats.Han:N0}\n分词词数  {stats.Words:N0}";
+            StatsSelectionDetails.Visibility = stats.HasSelection ? Visibility.Visible : Visibility.Collapsed;
+            StatsSelectionDetails.Text = $"选区\n字符（不含空白）  {stats.SelectedChars:N0}\n字符（含空白）  {stats.SelectedCharsWithSpaces:N0}\n汉字  {stats.SelectedHan:N0}\n分词词数  {stats.SelectedWords:N0}";
+        });
     }
 
     // --- Zoom（整体缩放，全应用一个值；缩放逻辑在 web 端用 CSS zoom 实现）---
 
-    // 注册缩放快捷键（Ctrl+Shift+加/减/0）。**坑（上一版的 bug）**：把 KeyboardAccelerator 加到 MenuFlyoutItem
+    // 注册缩放快捷键（Ctrl+Alt+加/减/0）。**坑（上一版的 bug）**：把 KeyboardAccelerator 加到 MenuFlyoutItem
     // 上、却不写 Invoked，指望它自动触发菜单项的 Click——**代码后置添加的 accelerator 不会自动 invoke 菜单项**，
     // 结果它把按键「吃掉」（WebView 也收不到了）却什么都不做 → 三个快捷键全失效。
     // 正解：accelerator 挂到根元素（窗口作用域），并写**显式 Invoked**直接调缩放逻辑。
@@ -273,23 +315,24 @@ public sealed partial class MainWindow
         if (Content is not UIElement rootEl) return;
 
         // 关掉「快捷键自动提示气泡」：把 accelerator 挂在根元素后，WinUI 会在指针进入/聚焦时
-        // 自动弹一个写着键位（如「Ctrl+Shift++」）的 ToolTip，鼠标移出再移回编辑区就重复弹、
+        // 自动弹一个写着键位（如「Ctrl+Alt++」）的 ToolTip，鼠标移出再移回编辑区就重复弹、
         // 还得点目录树才消失。设 Hidden 抑制这些自动提示（菜单里仍用 KeyboardAcceleratorTextOverride 显示文字）。
         rootEl.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
 
         AddAccel((VirtualKey)0xBB, ZoomAction.In);      // 主键盘 = / +
+        AddAccel((VirtualKey)0xBB, ZoomAction.In, true); // 输入 + 字符时额外按下 Shift 也可放大
         AddAccel(VirtualKey.Add, ZoomAction.In);        // 小键盘 +
         AddAccel((VirtualKey)0xBD, ZoomAction.Out);     // 主键盘 - / _
         AddAccel(VirtualKey.Subtract, ZoomAction.Out);  // 小键盘 -
         AddAccel(VirtualKey.Number0, ZoomAction.Reset); // 主键盘 0
         AddAccel(VirtualKey.NumberPad0, ZoomAction.Reset);
 
-        void AddAccel(VirtualKey key, ZoomAction action)
+        void AddAccel(VirtualKey key, ZoomAction action, bool shifted = false)
         {
             var acc = new KeyboardAccelerator
             {
                 Key = key,
-                Modifiers = VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift,
+                Modifiers = VirtualKeyModifiers.Control | VirtualKeyModifiers.Menu | (shifted ? VirtualKeyModifiers.Shift : VirtualKeyModifiers.None),
             };
             acc.Invoked += (_, e) =>
             {
@@ -330,13 +373,12 @@ public sealed partial class MainWindow
     }
 
     // 状态栏点选预设 → 设定缩放并下发给编辑器（web 应用后会回报，幂等）。
-    private void OnZoomPreset(object sender, RoutedEventArgs e)
+    private void OnZoomPresetOpening(object sender, object e) => EditorZoomPresets.SetFactor(_settings.EditorZoom);
+
+    private void OnZoomPreset(object? sender, double factor)
     {
-        if (sender is MenuFlyoutItem { Tag: string tag } &&
-            double.TryParse(tag, System.Globalization.CultureInfo.InvariantCulture, out var factor))
-        {
-            SetZoom(factor);
-        }
+        SetZoom(factor);
+        ZoomButton.Flyout.Hide();
     }
 
     // 视图菜单：放大 / 缩小 / 实际大小。步进 0.1，范围 [0.5, 3]（与 web 端一致）。
@@ -354,6 +396,7 @@ public sealed partial class MainWindow
     private void UpdateZoomIndicator(double factor)
     {
         ZoomButton.Content = $"{(int)System.Math.Round(factor * 100)}%";
+        EditorZoomPresets.SetFactor(factor);
     }
 
 }

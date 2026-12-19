@@ -52,6 +52,7 @@ public sealed partial class MainWindow
     private readonly HashSet<FileNode> _selection = [];
     private FileNode? _selectionAnchor;
     private bool _multiSelectMode;
+    private bool _rootSelected;
 
     private static bool IsKeyDown(VirtualKey k) =>
         (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(k)
@@ -83,7 +84,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private void MarkSelected(FileNode n) { if (_selection.Add(n)) n.IsSelected = true; }
+    private void MarkSelected(FileNode n) { _rootSelected = false; RootSelection.Visibility = Visibility.Collapsed; if (_selection.Add(n)) n.IsSelected = true; }
     private void MarkDeselected(FileNode n) { if (_selection.Remove(n)) n.IsSelected = false; }
 
     // 选中 node（级联向下）：文件夹连同其所有子孙一起选中；文件仅自身。不动祖先（不向上自动选）。
@@ -109,6 +110,8 @@ public sealed partial class MainWindow
 
     private void ClearSelection()
     {
+        _rootSelected = false;
+        RootSelection.Visibility = Visibility.Collapsed;
         foreach (var n in _selection) n.IsSelected = false;
         _selection.Clear();
     }
@@ -158,11 +161,9 @@ public sealed partial class MainWindow
     // Segoe Fluent Icons 字形（右键菜单/工具条用）。一律写成 \uXXXX 转义＝VS 里直接看得到码点、好改；
     // 改图标就换这里的四位十六进制（对照 Segoe Fluent Icons 字体表）。
     private const string GlyphOpen = "\uE8E5";       // OpenFile（打开笔记）
-    private const string GlyphNewNote = "\uE7C3";    // Page（新建笔记）
-    private const string GlyphNewFolder = "\uE8F4";  // NewFolder
     private const string GlyphRename = "\uE8AC";     // Rename
     private const string GlyphDelete = "\uE74D";     // Delete
-    private const string GlyphNotebook = "\uE8F1";   // Library（设为笔记本）
+    private const string GlyphNotebook = "\uE8F1";   // Library（笔记本集合）
     private const string GlyphCopy = "\uE8C8";       // Copy
     private const string GlyphCut = "\uE8C6";        // Cut
     private const string GlyphPaste = "\uE77F";      // Paste
@@ -175,44 +176,98 @@ public sealed partial class MainWindow
 
     private async void OnOpenVaultClick(object sender, RoutedEventArgs e) => await OpenFolderAsync();
 
-    // "打开文件夹": pick an existing folder, register it as a notebook (or reuse the
-    // one already registered for that path), then land on its detail page — same
-    // destination as 新建, so opening and creating feel consistent.
+    // 当前目录树根是否本身就是笔记本。只做精确路径匹配：普通工作区内可以包含嵌套笔记本。
+    private Notebook? CurrentWorkspaceNotebook => _fileService.CurrentFolder is { } folder
+        ? _settings.FindNotebookByPath(folder)
+        : null;
+
+    // “打开文件夹”始终进入目录树；是否同时注册为笔记本由设置决定。
+    // 已经注册过的目录保持其笔记本身份，不因“作为普通文件夹”设置而临时降级。
     private async Task OpenFolderAsync()
     {
         try
         {
-            while (true)
+            var path = await PickFolderPathAsync();
+            if (path is null) return;
+
+            if (_settings.FindNotebookByPath(path) is { } existing)
             {
-                var path = await PickFolderPathAsync();
-                if (path is null) return;
-
-                // 该目录已是笔记本：弹提示（写出路径+笔记本名）。用户可「重新选择目录」(继续循环) 或「显示笔记本」。
-                if (_settings.FindNotebookByPath(path) is { } existed)
-                {
-                    if (await ShowNotebookExistsAsync(existed, path)) continue; // 重新选择目录
-                    if (NotebookHomeView.Visibility == Visibility.Visible) ShowHomeInternal();
-                    NavigateTo(new ViewState(ViewKind.Detail, existed.Id));
-                    return;
-                }
-
-                var nb = _settings.AddOrGetNotebook(path);
-                if (NotebookHomeView.Visibility == Visibility.Visible) ShowHomeInternal();
-                NavigateTo(new ViewState(ViewKind.Detail, nb.Id));
+                ActivateNotebook(existing);
                 return;
             }
+
+            bool addAsNotebook;
+            if (_settings.OpenFolderBehavior == 2)
+            {
+                var choice = await AskOpenFolderBehaviorAsync(path);
+                if (choice is null) return;
+                addAsNotebook = choice.Value;
+            }
+            else
+            {
+                addAsNotebook = _settings.OpenFolderBehavior == 1;
+            }
+
+            if (addAsNotebook)
+                ActivateNotebook(_settings.AddOrGetNotebook(path));
+            else
+                OpenWorkspaceFolder(path);
         }
         catch (Exception ex)
         {
-            Log.Error(ex, "Failed to add notebook");
+            Log.Error(ex, "Failed to open folder");
         }
+    }
+
+    private void OpenWorkspaceFolder(string path)
+    {
+        _fileService.OpenFolder(path);
+        NavigateTo(new ViewState(ViewKind.Files, null));
+        ShowSidebarFiles();
+    }
+
+    // “每次询问”只需要两个并列动作；使用官方 ContentDialog，路径可选择复制。
+    private async Task<bool?> AskOpenFolderBehaviorAsync(string path)
+    {
+        var content = new StackPanel { Spacing = 8, Width = 460 };
+        content.Children.Add(new TextBlock
+        {
+            Text = "这个文件夹要作为普通工作区打开，还是同时添加到笔记本列表？",
+            TextWrapping = TextWrapping.Wrap
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = Path.GetFullPath(path),
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true,
+            FontSize = 12,
+            Opacity = 0.72
+        });
+
+        var dialog = new ContentDialog
+        {
+            Title = "打开文件夹",
+            Content = content,
+            PrimaryButtonText = "作为普通文件夹",
+            SecondaryButtonText = "添加为笔记本",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot
+        };
+        var result = await dialog.ShowAsync();
+        return result switch
+        {
+            ContentDialogResult.Primary => false,
+            ContentDialogResult.Secondary => true,
+            _ => null
+        };
     }
 
     // 文件菜单 → 新建（Ctrl+N）：在当前笔记本根目录建新笔记。
     private void OnNewNoteClick(object sender, RoutedEventArgs e) => StartNewNoteAtRoot();
 
-    // TabView 标签条右侧的 + 按钮：和 文件→新建 / 右键新建笔记 同一条流程，方便随手加 md。
-    private void EditorTabs_AddTabButtonClick(TabView sender, object args) => StartNewNoteAtRoot();
+    // TabView 标签条右侧的 + 按钮：编辑器层的新建文件，先进入草稿区。
+    private void EditorTabs_AddTabButtonClick(TabView sender, object args) => _ = CreateDraftNoteAsync();
 
     // Create a new note at the notebook root. Pops the naming flyout anchored on the tab-strip
     // + button (the click location) — no need to reveal the tree, the flyout owns its own focus.
@@ -395,13 +450,31 @@ public sealed partial class MainWindow
     // only fires for true blank clicks).
     private void FileTree_Tapped(object sender, TappedRoutedEventArgs e) => ClearSelection();
 
+    private void RootRow_PointerEntered(object sender, PointerRoutedEventArgs e) => RootHover.Visibility = Visibility.Visible;
+    private void RootRow_PointerExited(object sender, PointerRoutedEventArgs e) => RootHover.Visibility = Visibility.Collapsed;
+
+    private void RootRow_Tapped(object sender, TappedRoutedEventArgs e)
+    {
+        ClearSelection();
+        _selectionAnchor = null;
+        _rootSelected = true;
+        RootSelection.Visibility = Visibility.Visible;
+        FileTreeScroller.Focus(FocusState.Programmatic);
+        e.Handled = true;
+    }
+
     // Tree-scoped keyboard: Ctrl+A selects all visible rows, Delete deletes the selection.
     // Routed here only when the scroller has focus (a tree row was clicked), so it doesn't
     // clash with the editor's own Ctrl+A / Delete (WebView2 has focus there).
     private void FileTree_KeyDown(object sender, KeyRoutedEventArgs e)
     {
         var ctrl = IsKeyDown(VirtualKey.Control);
-        if (e.Key == VirtualKey.A && ctrl)
+        if (e.Key == VirtualKey.Escape && CanCancelFileCut())
+        {
+            CancelFileCut();
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.A && ctrl)
         {
             SelectAllVisible();
             e.Handled = true;
@@ -485,33 +558,84 @@ public sealed partial class MainWindow
     // --- Tree (re)load + incremental mutation ---
 
     // Full (re)load — only on a real context switch (active folder changed) or manual refresh.
-    private void LoadTree()
+    private CancellationTokenSource? _treeScan;
+    private string? _displayedTreeRoot;
+
+    private void LoadTree() => _ = LoadTreeAsync(false);
+
+    private async Task LoadTreeAsync(bool preserve)
     {
-        _activeNode = null;
-        _selection.Clear();         // FileNode objects are recreated below; drop stale refs
-        _selectionAnchor = null;
-        if (FileTree.ItemsSource is null) FileTree.ItemsSource = _visibleRows; // bind once (stable instance)
-        if (_fileService.CurrentFolder is null)
+        _treeScan?.Cancel();
+        using var scan = new CancellationTokenSource();
+        _treeScan = scan;
+        var root = _fileService.CurrentFolder;
+        if (FileTree.ItemsSource is null) FileTree.ItemsSource = _visibleRows;
+        if (!string.Equals(root, _displayedTreeRoot, StringComparison.OrdinalIgnoreCase))
         {
+            _activeNode = null;
+            ClearSelection();
+            _selectionAnchor = null;
             _treeRoots = [];
             _visibleRows.Clear();
-            return;
+            _displayedTreeRoot = root;
+            preserve = false;
         }
-        _treeRoots = _fileService.GetTree();
-        RebuildVisibleRows();
+        if (root is null) { _treeScan = null; return; }
+        try
+        {
+            // 在后台构建尚未绑定的节点；固定根路径，取消/切目录后禁止提交旧结果。
+            var revision = _fileService.TreeRevision;
+            var nodes = await Task.Run(() => Mica.Services.FileService.ScanTree(root, scan.Token), scan.Token);
+            if (scan.IsCancellationRequested || _fileService.CurrentFolder != root) return;
+            if (revision != _fileService.TreeRevision)
+            {
+                // 扫描期间发生新建/搬运时重读，不能用旧快照覆盖刚完成的操作。
+                _ = LoadTreeAsync(true);
+                return;
+            }
+            var expanded = preserve ? CaptureExpandedRels() : new HashSet<string>();
+            var selected = preserve ? _selection.Select(n => n.RelPath).ToArray() : [];
+            var anchor = preserve ? _selectionAnchor?.RelPath : null;
+            var rootSelected = preserve && _rootSelected;
+            ClearSelection();
+            _activeNode = null;
+            _treeRoots = nodes;
+            RefreshNotebookMarkers();
+            ReapplyExpanded(expanded);
+            foreach (var rel in selected)
+                if (FindNodeByRel(rel) is { } node) MarkSelected(node);
+            _selectionAnchor = anchor is null ? null : FindNodeByRel(anchor);
+            _rootSelected = rootSelected;
+            RootSelection.Visibility = rootSelected ? Visibility.Visible : Visibility.Collapsed;
+            if (EditorTabs.SelectedItem is TabViewItem { Tag: string token }) SetActiveFile(token);
+            _ = RefreshCutAppearanceAsync();
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Log.Warning(ex, "无法读取工作区目录树: {Root}", root); }
+        finally { if (ReferenceEquals(_treeScan, scan)) _treeScan = null; }
+    }
+
+    private void RefreshNotebookMarkers()
+    {
+        void Walk(IEnumerable<FileNode> nodes)
+        {
+            foreach (var node in nodes)
+            {
+                if (!node.IsDirectory) continue;
+                var full = _fileService.ResolveFullPath(node.RelPath);
+                node.IsNotebook = full is not null && _settings.FindNotebookByPath(full) is not null;
+                Walk(node.Children);
+            }
+        }
+
+        Walk(_treeRoots);
+        UpdateRootRowIcon(CurrentWorkspaceNotebook is not null);
     }
 
     // Manual refresh (右键「刷新」): rebuild from disk but KEEP the user's expanded folders as-is
     // (#3 — refresh shouldn't reshuffle the tree). The open-file 竖条 is restored without forcing
     // any expand/scroll; use the 定位 button to jump to the open file.
-    private void RefreshTree()
-    {
-        var expanded = CaptureExpandedRels();
-        var token = (EditorTabs.SelectedItem as Microsoft.UI.Xaml.Controls.TabViewItem)?.Tag as string;
-        LoadTree();
-        ReapplyExpanded(expanded);
-        if (token is not null) SetActiveFile(token);
-    }
+    private void RefreshTree() => _ = LoadTreeAsync(true);
 
     // Snapshot the rel paths of currently-expanded folders (to restore across a full reload).
     private HashSet<string> CaptureExpandedRels()
@@ -806,7 +930,7 @@ public sealed partial class MainWindow
         if (_fileService.CurrentFolder is null) return;
         // 标题带上目标位置，告诉用户建到哪个文件夹下（根目录显示笔记本/「根目录」名）。
         var where = string.IsNullOrEmpty(dir)
-            ? (_settings.ActiveNotebook?.Name ?? "根目录")
+            ? (CurrentWorkspaceNotebook?.Name ?? _fileService.FolderName ?? "根目录")
             : Path.GetFileName(dir);
         ShowNameFlyout(anchor, position,
             (isFolder ? "新建文件夹" : "新建笔记") + $"（{where}）",
@@ -868,8 +992,10 @@ public sealed partial class MainWindow
             if (done) return;
             done = true;
             var name = box.Text.Trim();
+            // 关闭动画完成后再创建，避免 Flyout 恢复焦点时覆盖新笔记的输入焦点。
+            if (!string.IsNullOrEmpty(name) && !HasInvalidChars(name))
+                flyout.Closed += (_, _) => onConfirm(name);
             flyout.Hide();
-            if (!string.IsNullOrEmpty(name) && !HasInvalidChars(name)) onConfirm(name);
         }
 
         okBtn.Click += (_, _) => Confirm();
@@ -919,7 +1045,7 @@ public sealed partial class MainWindow
 
             if (!isFolder && _settings.OpenNoteAfterCreate
                 && _fileService.ResolveFullPath(actual) is { } full)
-                await OpenNoteAsync(full);
+                await OpenNoteAsync(full, focusAfterLoad: true);
         }
         catch (Exception ex)
         {
@@ -937,11 +1063,17 @@ public sealed partial class MainWindow
         var newRel = string.IsNullOrEmpty(parent) ? name : $"{parent}/{name}";
         var oldRel = node.RelPath;
         if (string.Equals(newRel, oldRel, StringComparison.Ordinal)) return;
+        if (_fileService.ResolveFullPath(oldRel) is not { } oldFull ||
+            _fileService.ResolveFullPath(newRel) is not { } newFull)
+        {
+            return;
+        }
+        if (!await FlushActiveEditorBeforePathChangeAsync(oldFull, node.IsDirectory)) return;
 
         try { await _fileService.RenameEntryAsync(oldRel, newRel); }
         catch (Exception ex) { Log.Warning(ex, "Rename failed: {Old} -> {New}", oldRel, newRel); return; }
 
-        if (!node.IsDirectory) RetargetOpenTab(oldRel, newRel);
+        var activeMoved = await RetargetTabsUnderAsync(oldFull, newFull, node.IsDirectory);
         var coll = CollectionForDir(parent);
         FlatRemoveNode(node);            // pull the old row (and subtree) out of the flat list
         coll.Remove(node);
@@ -949,6 +1081,11 @@ public sealed partial class MainWindow
         node.Name = Path.GetFileName(newRel);
         InsertSorted(coll, node);
         FlatInsertNode(parent, node);    // re-insert at the new sorted position (subtree preserved)
+        if (activeMoved is not null)
+        {
+            SetActiveFile(activeMoved);
+            await ReloadOpenTabAsync(activeMoved);
+        }
     }
 
     // Generic visual-tree descendant search (used to anchor popups on a template part, e.g.
@@ -988,18 +1125,26 @@ public sealed partial class MainWindow
         if (permanent) ApplyDangerPrimary(dialog);
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
 
-        await DeleteNodeCoreAsync(node, permanent);
+        if (await DeleteNodeCoreAsync(node, permanent))
+            ShowDeleteResult([node], permanent);
     }
 
     // Delete one node (no dialog): close its tabs, recycle its .mica assets, delete on disk,
     // then prune it from the flat list + tree. Shared by single delete and batch delete.
-    private async Task DeleteNodeCoreAsync(FileNode node, bool permanent)
+    private async Task<bool> DeleteNodeCoreAsync(FileNode node, bool permanent)
     {
-        // 先关掉相关标签：否则被删笔记的标签还开着、WebView 正显示其图片，回收 .mica 资产目录可能因占用失败。
-        CloseTabsUnder(node.RelPath, node.IsDirectory);
+        if (_documentOperation || _closingDocuments || _pendingDocumentLoads > 0) return false;
+        if (_fileService.ResolveFullPath(node.RelPath) is not { } removedPath) return false;
+        _documentOperation = true;
 
         try
         {
+            await DocumentSessions.CompleteInternalRemovalAsync(removedPath, async () =>
+            {
+                if (node.IsDirectory) await _fileService.DeleteFolderAsync(node.RelPath, permanent);
+                else await _fileService.DeleteFileAsync(node.RelPath, permanent);
+            }, node.IsDirectory);
+            CloseTabsUnder(node.RelPath, node.IsDirectory);
             // 删 .mica 资产（删笔记/文件夹连带删其图片，无孤儿），best-effort：失败只记日志，不阻断主删除。
             try
             {
@@ -1008,15 +1153,16 @@ public sealed partial class MainWindow
                     Log.Information("Deleted note assets: {Dir} (permanent={Permanent})", gone, permanent);
             }
             catch (Exception ex) { Log.Warning(ex, "Delete note assets failed: {Rel}", node.RelPath); }
-            if (node.IsDirectory) await _fileService.DeleteFolderAsync(node.RelPath, permanent);
-            else await _fileService.DeleteFileAsync(node.RelPath, permanent);
         }
-        catch (Exception ex) { Log.Warning(ex, "Delete failed: {Rel}", node.RelPath); return; }
+        catch (Exception ex) { Log.Warning(ex, "Delete failed: {Rel}", node.RelPath); ShowOperationNotice("删除未完成", ex.Message, InfoBarSeverity.Error); return false; }
+        finally { _documentOperation = false; }
 
         if (ReferenceEquals(_activeNode, node)) _activeNode = null;
-        _selection.Remove(node);
+        MarkDeselected(node);
+        foreach (var child in Descendants(node)) MarkDeselected(child);
         FlatRemoveNode(node);
         CollectionForDir(ParentDir(node.RelPath)).Remove(node);
+        return true;
     }
 
     // Batch delete the current multi-selection (Delete key / multi-select context menu). Pares
@@ -1044,7 +1190,10 @@ public sealed partial class MainWindow
         if (permanent) ApplyDangerPrimary(dialog);
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
 
-        foreach (var node in targets) await DeleteNodeCoreAsync(node, permanent);
+        var deleted = new List<FileNode>();
+        foreach (var node in targets)
+            if (await DeleteNodeCoreAsync(node, permanent)) deleted.Add(node);
+        if (deleted.Count == targets.Count) ShowDeleteResult(deleted, permanent);
         _selectionAnchor = null;
     }
 
@@ -1066,7 +1215,10 @@ public sealed partial class MainWindow
         AddMenuItem(flyout, "剪切", GlyphCut, () => ClipboardCopy(cut: true));
         flyout.Items.Add(new MenuFlyoutSeparator());
         AddMenuItem(flyout, $"删除 {TopLevelSelection().Count} 项", GlyphDelete, () => _ = DeleteSelectionAsync());
-        AddMenuItem(flyout, "复制路径", GlyphCopy, CopySelectionPaths);
+        if (CanCancelFileCut()) AddMenuItem(flyout, "取消剪切", GlyphClose, CancelFileCut);
+        AddMenuItem(flyout, "复制路径", Mica.Controls.FileIcons.Create("copyPath"), CopySelectionPaths);
+        flyout.Items.Add(new MenuFlyoutSeparator());
+        AddExportMenu(flyout, TopLevelSelection().Select(n => _fileService.ResolveFullPath(n.RelPath)!));
         flyout.ShowAt(anchor, position);
     }
 
@@ -1080,109 +1232,20 @@ public sealed partial class MainWindow
         if (paths.Count > 0) CopyTextToClipboard(string.Join(Environment.NewLine, paths));
     }
 
-    // --- File copy / cut / paste + duplicate (P2b) ---
-    // 内部剪贴板存**绝对源路径 + 源笔记本根**（不是相对路径）——这样切到别的笔记本再粘贴也能找回源、跨笔记本可用
-    // （相对路径会被目标笔记本错误解析）。剪切一次性（粘完清空）；复制可重复粘到多处。落盘（含 .mica 资产搬运 +
-    // <img src> 改写）统一走 FileService.TransferEntryAsync(srcAbs, srcRoot, ...)（跨根引擎）。
-    private List<string> _clipboardAbs = [];
-    private string? _clipboardSrcRoot;
-    private bool _clipboardCut;
-
-    private void ClipboardCopy(bool cut)
-    {
-        var targets = TopLevelSelection();
-        if (targets.Count == 0 || _fileService.CurrentFolder is null) return;
-        _clipboardAbs = targets
-            .Select(n => _fileService.ResolveFullPath(n.RelPath))
-            .Where(p => p is not null).Select(p => p!)
-            .ToList();
-        _clipboardSrcRoot = _fileService.CurrentFolder;
-        _clipboardCut = cut;
-        // 同步把文件列表镜像到系统剪贴板，让「Mica 复制/剪切 → 资源管理器粘贴」也通（双向）。
-        _ = MirrorToSystemClipboardAsync(_clipboardAbs.ToList(), cut);
-    }
-
-    // 把内部剪贴板的文件/文件夹镜像到系统剪贴板（StorageItems + 复制/移动意图）。
-    //  • RequestedOperation=Move 让资源管理器把「剪切」识别为移动（映射到 Preferred DropEffect）。
-    //  • 路径要 GetFullPath 规范化，否则 StorageFile/Folder.GetFromPathAsync 对带 ../ 或正斜杠的路径会抛。
-    //  • 置 _selfClipboardWrite，避免我们这次写触发 ContentChanged 把刚设好的内部剪贴板又清掉（见 OnSystemClipboardChanged）。
-    private async Task MirrorToSystemClipboardAsync(List<string> paths, bool cut)
-    {
-        try
-        {
-            var items = new List<IStorageItem>();
-            foreach (var p in paths)
-            {
-                var full = Path.GetFullPath(p);
-                if (Directory.Exists(full)) items.Add(await StorageFolder.GetFolderFromPathAsync(full));
-                else if (File.Exists(full)) items.Add(await StorageFile.GetFileFromPathAsync(full));
-            }
-            if (items.Count == 0) return;
-            var pkg = new DataPackage
-            {
-                RequestedOperation = cut ? DataPackageOperation.Move : DataPackageOperation.Copy,
-            };
-            pkg.SetStorageItems(items);
-            _selfClipboardWrite = true;
-            Clipboard.SetContent(pkg);
-        }
-        catch (Exception ex) { Log.Warning(ex, "Mirror to system clipboard failed"); }
-    }
-
     // Duplicate a note in place → "xxx (1).md" (deduped), copying its assets, then open it.
     private async Task DuplicateNodeAsync(FileNode node)
     {
         if (node.IsDirectory || _fileService.CurrentFolder is null) return;
         try
         {
-            var dest = await _fileService.TransferEntryAsync(node.RelPath, ParentDir(node.RelPath), isCopy: true);
-            InsertNewEntry(ParentDir(node.RelPath), dest);
-            if (_fileService.ResolveFullPath(dest) is { } full) await OpenNoteAsync(full);
+            var root = _fileService.CurrentFolder;
+            var source = Path.GetFullPath(Path.Combine(root, node.RelPath));
+            var results = await TransferFilesAsync([new(source, ResolveTransferSourceRoot(source, root))], root, ParentDir(node.RelPath), true);
+            if (results?.FirstOrDefault(r => r.Status == "success")?.Destination is { } full)
+                await OpenNoteAsync(full);
         }
         catch (Exception ex) { Log.Error(ex, "Duplicate failed: {Rel}", node.RelPath); }
     }
-
-    // 粘贴到 targetDir（""=根）。复制保留源；剪切移动（重定向标签、同笔记本时摘源行）后清空剪贴板。
-    // 跨笔记本：源在剪贴板记录的 _clipboardSrcRoot 下，引擎按源根定位 .mica 资产、按目标位置重算 <img src>。
-    private async Task PasteIntoAsync(string targetDir)
-    {
-        if (_fileService.CurrentFolder is null) return;
-        // 内部剪贴板（Mica 自己复制/剪切，含「剪切=移动」语义）优先；为空则回退**系统剪贴板**——
-        // 即从资源管理器复制来的文件/文件夹（一律复制进来，复用外部拖入那条搬运链路）。
-        if (_clipboardAbs.Count > 0)
-        {
-            if (_clipboardSrcRoot is null) return;
-            var cut = _clipboardCut;
-            await TransferAbsIntoAsync(_clipboardAbs.ToList(), _clipboardSrcRoot, targetDir, isCopy: !cut);
-            // 不动用户的选中（粘贴是用户决定的动作，但选中归用户管）。剪切是一次性，粘完清空。
-            if (cut) { _clipboardAbs = []; _clipboardSrcRoot = null; _clipboardCut = false; }
-            return;
-        }
-        await PasteFromSystemClipboardAsync(targetDir);
-    }
-
-    // 从系统剪贴板粘贴外部文件/文件夹（资源管理器复制的）。读剪贴板/读盘可能抛（被占用/虚拟项），吞掉记日志。
-    private async Task PasteFromSystemClipboardAsync(string targetDir)
-    {
-        try
-        {
-            var view = Clipboard.GetContent();
-            if (!view.Contains(StandardDataFormats.StorageItems)) return;
-            var items = await view.GetStorageItemsAsync();
-            await ImportExternalItemsAsync(items, targetDir);
-        }
-        catch (Exception ex) { Log.Warning(ex, "Paste from system clipboard failed"); }
-    }
-
-    // 系统剪贴板里是否有文件/文件夹（决定右键「粘贴」/Ctrl+V 是否可用）。GetContent 可能抛，吞掉当无。
-    private static bool SystemClipboardHasFiles()
-    {
-        try { return Clipboard.GetContent().Contains(StandardDataFormats.StorageItems); }
-        catch { return false; }
-    }
-
-    // 当前是否有可粘贴的东西（内部剪贴板 或 系统剪贴板里的外部文件）。
-    private bool CanPaste() => _clipboardAbs.Count > 0 || SystemClipboardHasFiles();
 
     // 拖拽（同笔记本内部树）：把当前笔记本的相对 rels 转成绝对路径，复用统一引擎（srcRoot=当前笔记本）。
     private async Task TransferRelsIntoAsync(List<string> rels, string targetDir, bool isCopy)
@@ -1196,52 +1259,55 @@ public sealed partial class MainWindow
     // 当前笔记本的 targetDir 下。isCopy=false 移动（重定向标签；同笔记本时摘源行）。
     //  • 同笔记本：套用「自身/子孙/原父目录」逐项守卫（跳过不取消整批，多选拖到选中集里的目标文件夹＝跳过它进其余）。
     //  • 跨笔记本：源不在当前树里，无需守卫/摘行；落盘 + 资产搬运由 FileService 跨根引擎处理。
-    private async Task TransferAbsIntoAsync(List<string> srcAbsList, string srcRoot, string targetDir, bool isCopy)
+    private async Task TransferAbsIntoAsync(List<string> paths, string sourceRoot, string targetDir, bool isCopy)
     {
-        if (srcAbsList.Count == 0 || _fileService.CurrentFolder is null) return;
-        targetDir = (targetDir ?? "").Replace('\\', '/').Trim('/');
-        var sameNotebook = PathsEqual(srcRoot, _fileService.CurrentFolder);
+        var root = _fileService.CurrentFolder;
+        if (root is null) return;
+        await TransferFilesAsync(paths.Select(path => new FileClipboardEntry(path, sourceRoot)).ToList(), root, targetDir, isCopy);
+    }
 
-        foreach (var srcAbs in srcAbsList)
+    private bool PathChangeAffectsActiveTab(string oldAbs, bool isDir)
+    {
+        if (EditorTabs.SelectedItem is not TabViewItem { Tag: string activePath }) return false;
+        return PathsEqual(activePath, oldAbs) || (isDir && IsPathUnder(oldAbs, activePath));
+    }
+
+    // 重命名/移动当前正在编辑的文件前，先等待自动保存队列落盘。否则旧路径的延迟写入
+    // 会在移动完成后重新创建原文件；文件夹操作同理会把整篇笔记写回旧目录。
+    private async Task<bool> FlushActiveEditorBeforePathChangeAsync(string oldAbs, bool isDir)
+    {
+        if (PathChangeAffectsActiveTab(oldAbs, isDir) && !await SaveCurrentEditorAsync()) return false;
+        if (OpenDocumentPaths().Any(p => (PathsEqual(p, oldAbs) || isDir && IsPathUnder(oldAbs, p)) && DocumentSessions.HasRecovery(p)))
         {
-            var isDir = Directory.Exists(srcAbs);
-            FileNode? srcNode = null;
-            if (sameNotebook && ToCurrentRel(srcAbs) is { } srcRel)
-            {
-                // 守卫：不能搬进自身/自己的子目录；移动到原父目录是空操作（复制到原父→生成 xxx (1) 副本，允许）。
-                if (targetDir == srcRel ||
-                    targetDir.StartsWith(srcRel + "/", StringComparison.OrdinalIgnoreCase)) continue;
-                if (!isCopy && targetDir == ParentDir(srcRel)) continue;
-                srcNode = FindNodeByRel(srcRel);
-            }
-
-            string destRel;
-            try { destRel = await _fileService.TransferEntryAsync(srcAbs, srcRoot, targetDir, isCopy: isCopy); }
-            catch (Exception ex) { Log.Error(ex, "Transfer failed: {Src} -> {Dir}", srcAbs, targetDir); continue; }
-
-            if (!isCopy)
-            {
-                // 移动：重定向打开的标签（绝对 token，跨笔记本也对）；同笔记本时把源行从当前树摘掉。
-                if (_fileService.ResolveFullPath(destRel) is { } destAbs)
-                    RetargetTabsUnder(srcAbs, destAbs, isDir);
-                if (sameNotebook && srcNode is not null)
-                {
-                    if (ReferenceEquals(_activeNode, srcNode)) _activeNode = null;
-                    _selection.Remove(srcNode);
-                    FlatRemoveNode(srcNode);
-                    CollectionForDir(ParentDir(srcNode.RelPath)).Remove(srcNode);
-                }
-            }
-
-            InsertNewEntry(targetDir, destRel);
+            await ShowMessageAsync("暂时无法操作文件", "相关标签存在尚未写入的内容或外部冲突，请先处理后再搬运或维护文件。");
+            return false;
         }
+        return true;
+    }
+
+    private async Task<bool> FlushActiveEditorBeforePathChangesAsync(IEnumerable<string> sources)
+    {
+        foreach (var source in sources)
+        {
+            if (!await FlushActiveEditorBeforePathChangeAsync(source, Directory.Exists(source))) return false;
+        }
+        return true;
     }
 
     // 两个绝对路径是否指同一目录（规范化 + 去尾分隔符 + 忽略大小写）。判断剪贴板源根是否＝当前笔记本。
     private static bool PathsEqual(string? a, string? b) =>
         a is not null && b is not null && string.Equals(
-            Path.GetFullPath(a).TrimEnd('\\', '/'), Path.GetFullPath(b).TrimEnd('\\', '/'),
+            NormalizeAbsolutePath(a), NormalizeAbsolutePath(b),
             StringComparison.OrdinalIgnoreCase);
+
+    private static string NormalizeAbsolutePath(string path)
+    {
+        var full = Path.GetFullPath(path).Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+        var root = Path.GetPathRoot(full);
+        return root is not null && full.Length <= root.Length
+            ? root
+            : full.TrimEnd(Path.DirectorySeparatorChar);
+    }
 
     // Build a FileNode for a freshly created dest path and splice it into the tree + flat list
     // (expanding the target folder first so the row lands visibly). Returns the new node.
@@ -1249,13 +1315,15 @@ public sealed partial class MainWindow
     {
         var node = _fileService.BuildNode(destRel);
         if (node is null) return null;
+        if (node.IsDirectory && _fileService.ResolveFullPath(node.RelPath) is { } full)
+            node.IsNotebook = _settings.FindNotebookByPath(full) is not null;
         node.ShowCheckBox = _multiSelectMode; // 多选模式下移入/复制进来的节点也带勾选框
         if (!string.IsNullOrEmpty(targetDir)
             && FindNodeByRel(targetDir) is { IsDirectory: true } parent && !parent.IsExpanded)
             ExpandRow(parent);
         InsertSorted(CollectionForDir(targetDir), node);
         FlatInsertNode(targetDir, node);
-        if (IsParentSelected(targetDir)) SelectCascade(node); // 目标文件夹已选中 → 移入项也并入选中（含其子孙）
+        if (_multiSelectMode && IsParentSelected(targetDir)) SelectCascade(node); // 目标文件夹已选中 → 移入项也并入选中（含其子孙）
         return node;
     }
 
@@ -1265,21 +1333,45 @@ public sealed partial class MainWindow
 
     // Retarget open tabs after a move: tokens are absolute, so rewrite any token equal to (or,
     // for a folder, under) the old absolute path to the new location.
-    private void RetargetTabsUnder(string oldAbs, string newAbs, bool isDir)
+    private async Task<string?> RetargetTabsUnderAsync(string oldAbs, string newAbs, bool isDir)
     {
+        oldAbs = NormalizeAbsolutePath(oldAbs);
+        newAbs = NormalizeAbsolutePath(newAbs);
+        _settings.RetargetNavigationPaths(oldAbs, newAbs, isDir);
         var prefix = oldAbs + Path.DirectorySeparatorChar;
+        string? activeOldPath = null;
+        string? activeNewPath = null;
         foreach (var tab in EditorTabs.TabItems.OfType<TabViewItem>())
         {
             if (tab.Tag is not string tag) continue;
-            string? moved = tag == oldAbs ? newAbs
-                : isDir && tag.StartsWith(prefix, StringComparison.Ordinal)
-                    ? newAbs + Path.DirectorySeparatorChar + tag[prefix.Length..]
+            var normalizedTag = NormalizeAbsolutePath(tag);
+            string? moved = string.Equals(normalizedTag, oldAbs, StringComparison.OrdinalIgnoreCase) ? newAbs
+                : isDir && normalizedTag.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    ? newAbs + Path.DirectorySeparatorChar + normalizedTag[prefix.Length..]
                     : null;
             if (moved is null) continue;
+            await DocumentSessions.ForgetAsync(tag, discardRecovery: true);
+            await DocumentSessions.ForgetAsync(moved, discardRecovery: true);
             tab.Tag = moved;
             tab.Header = Path.GetFileName(moved);
+            if (ReferenceEquals(EditorTabs.SelectedItem, tab))
+            {
+                activeOldPath = tag;
+                activeNewPath = moved;
+            }
         }
         PersistOpenTabs();
+        if (activeOldPath is not null && activeNewPath is not null)
+        {
+            // 先迁移 Web 会话身份与滚动书签，再由调用方从新路径重读磁盘内容。
+            // FileService 可能在搬资产时改写图片 src，不能让旧内存文档随后覆盖它。
+            _ipcRouter.SendNotification("editor.pathChanged", new
+            {
+                oldPath = activeOldPath,
+                newPath = activeNewPath,
+            });
+        }
+        return activeNewPath;
     }
 
     // --- Context menus ---
@@ -1308,8 +1400,8 @@ public sealed partial class MainWindow
         // fully closed before we show another flyout on the same anchor.
         if (menuNode.IsDirectory)
         {
-            AddMenuItem(flyout, "新建笔记", GlyphNewNote, () => DeferOnTree(() => PromptCreate(menuNode.RelPath, isFolder: false, fe)));
-            AddMenuItem(flyout, "新建文件夹", GlyphNewFolder, () => DeferOnTree(() => PromptCreate(menuNode.RelPath, isFolder: true, fe)));
+            AddMenuItem(flyout, "新建笔记", Mica.Controls.FileIcons.Create("newNote"), () => DeferOnTree(() => PromptCreate(menuNode.RelPath, isFolder: false, fe)));
+            AddMenuItem(flyout, "新建文件夹", Mica.Controls.FileIcons.Create("newFolder"), () => DeferOnTree(() => PromptCreate(menuNode.RelPath, isFolder: true, fe)));
             flyout.Items.Add(new MenuFlyoutSeparator());
         }
         else
@@ -1318,8 +1410,8 @@ public sealed partial class MainWindow
             AddMenuItem(flyout, "打开", GlyphOpen, () => OpenNode(menuNode));
             // 仅当该笔记已在标签里打开时给「关闭」入口（关闭本身在 TabView 里做，这里是便捷入口）。
             if (IsNoteOpen(menuNode.RelPath))
-                AddMenuItem(flyout, "关闭", GlyphClose, () => CloseTabsUnder(menuNode.RelPath, isDirectory: false));
-            AddMenuItem(flyout, "创建副本", GlyphCopy, () => _ = DuplicateNodeAsync(menuNode));
+                AddMenuItem(flyout, "关闭", Mica.Controls.FileIcons.Create("closeFile"), () => CloseTabsUnder(menuNode.RelPath, isDirectory: false));
+            AddMenuItem(flyout, "创建副本", Mica.Controls.FileIcons.Create("duplicate"), () => _ = DuplicateNodeAsync(menuNode));
             flyout.Items.Add(new MenuFlyoutSeparator());
         }
         // 复制/剪切到内部剪贴板；文件夹还能把剪贴板内容粘进来。
@@ -1331,10 +1423,18 @@ public sealed partial class MainWindow
         AddMenuItem(flyout, "重命名", GlyphRename, () => DeferOnTree(() => PromptRename(menuNode, fe)));
         AddMenuItem(flyout, "删除", GlyphDelete, () => _ = DeleteNodeAsync(menuNode));
         flyout.Items.Add(new MenuFlyoutSeparator());
-        if (menuNode.IsDirectory)
-            AddMenuItem(flyout, "设为笔记本", GlyphNotebook, () => SetFolderAsNotebook(menuNode));
-        AddMenuItem(flyout, "复制路径", GlyphCopy, () => CopyNodePath(menuNode));
+        if (menuNode.IsDirectory
+            && _fileService.ResolveFullPath(menuNode.RelPath) is { } folderPath
+            && _settings.FindNotebookByPath(folderPath) is null)
+            AddMenuItem(flyout, "设为笔记本", Mica.Controls.FileIcons.Create("setNotebook"), () => SetFolderAsNotebook(menuNode));
+        if (CanCancelFileCut()) AddMenuItem(flyout, "取消剪切", GlyphClose, CancelFileCut);
+        AddMenuItem(flyout, "复制路径", Mica.Controls.FileIcons.Create("copyPath"), () => CopyNodePath(menuNode));
         AddMenuItem(flyout, "在资源管理器中显示", GlyphReveal, () => RevealInExplorer(menuNode));
+        if (_fileService.ResolveFullPath(menuNode.RelPath) is { } starPath &&
+            (menuNode.IsDirectory || Path.GetExtension(starPath).Equals(".md", StringComparison.OrdinalIgnoreCase)))
+            AddStarMenuItem(flyout, starPath, menuNode.IsDirectory);
+        flyout.Items.Add(new MenuFlyoutSeparator());
+        AddExportMenu(flyout, [_fileService.ResolveFullPath(menuNode.RelPath)!]);
 
         flyout.ShowAt(fe, e.GetPosition(fe));
         e.Handled = true;
@@ -1349,48 +1449,51 @@ public sealed partial class MainWindow
         var pos = e.GetPosition(anchor);
 
         var flyout = new MenuFlyout();
-        AddMenuItem(flyout, "新建笔记", GlyphNewNote, () => DeferOnTree(() => PromptCreate("", isFolder: false, anchor, pos)));
-        AddMenuItem(flyout, "新建文件夹", GlyphNewFolder, () => DeferOnTree(() => PromptCreate("", isFolder: true, anchor, pos)));
+        AddMenuItem(flyout, "新建笔记", Mica.Controls.FileIcons.Create("newNote"), () => DeferOnTree(() => PromptCreate("", isFolder: false, anchor, pos)));
+        AddMenuItem(flyout, "新建文件夹", Mica.Controls.FileIcons.Create("newFolder"), () => DeferOnTree(() => PromptCreate("", isFolder: true, anchor, pos)));
         if (CanPaste())
             AddMenuItem(flyout, "粘贴", GlyphPaste, () => _ = PasteIntoAsync(""));
         flyout.Items.Add(new MenuFlyoutSeparator());
-        AddMenuItem(flyout, "复制路径", GlyphCopy, CopyRootPath);
+        if (CanCancelFileCut()) AddMenuItem(flyout, "取消剪切", GlyphClose, CancelFileCut);
+        AddMenuItem(flyout, "复制路径", Mica.Controls.FileIcons.Create("copyPath"), CopyRootPath);
         AddMenuItem(flyout, "刷新", GlyphRefresh, RefreshTree);
         AddMenuItem(flyout, "在资源管理器中打开", GlyphOpenFolder, OpenCurrentFolderInExplorer);
+        AddStarMenuItem(flyout, _fileService.CurrentFolder, isDirectory: true);
+        if (CurrentWorkspaceNotebook is null)
+            AddMenuItem(flyout, "设为笔记本", Mica.Controls.FileIcons.Create("setNotebook"), SetCurrentFolderAsNotebook);
         flyout.Items.Add(new MenuFlyoutSeparator());
         // 快速切换笔记本（复制/剪切后切到目标笔记本再粘贴；也兼作名称快切）。
         flyout.Items.Add(BuildSwitchNotebookSubmenu());
         flyout.Items.Add(new MenuFlyoutSeparator());
         AddMenuItem(flyout, "关闭目录树", GlyphOpenPane, () => SetSidebarVisible(false));
+        flyout.Items.Add(new MenuFlyoutSeparator());
+        AddExportMenu(flyout, [_fileService.CurrentFolder]);
 
         flyout.ShowAt(anchor, pos);
         e.Handled = true;
     }
 
-    // 「切换笔记本」二级菜单：每个笔记本一项，当前活动项打勾；点其它项＝切过去（同 进入笔记本）。
+    // 「切换笔记本」二级菜单：每个笔记本一项，当前活动项打勾；点其它项＝切过去（同 打开笔记本）。
     // 名称过长用省略号截断，完整名作 ToolTip 悬浮可见。
     private MenuFlyoutSubItem BuildSwitchNotebookSubmenu()
     {
-        var sub = new MenuFlyoutSubItem { Text = "切换笔记本", Icon = new FontIcon { Glyph = GlyphNotebook } };
+        var sub = new MenuFlyoutSubItem { Text = "切换笔记本", Icon = Mica.Controls.FileIcons.Create("switchNotebook") };
         if (_settings.Notebooks.Count == 0)
         {
             sub.Items.Add(new MenuFlyoutItem { Text = "（没有笔记本）", IsEnabled = false });
             return sub;
         }
-        var activeId = _settings.ActiveNotebook?.Id;
+        var activeId = CurrentWorkspaceNotebook?.Id;
         foreach (var nb in _settings.Notebooks)
         {
             var captured = nb;
-            var item = new ToggleMenuFlyoutItem { Text = Ellipsize(nb.Name, 22), IsChecked = nb.Id == activeId };
+            var item = new ToggleMenuFlyoutItem { Text = nb.Name, IsChecked = nb.Id == activeId };
             ToolTipService.SetToolTip(item, nb.Name);
-            item.Click += (_, _) => { if (captured.Id != _settings.ActiveNotebook?.Id) ActivateNotebook(captured); };
+            item.Click += (_, _) => { if (captured.Id != CurrentWorkspaceNotebook?.Id) ActivateNotebook(captured); };
             sub.Items.Add(item);
         }
         return sub;
     }
-
-    private static string Ellipsize(string s, int max) =>
-        string.IsNullOrEmpty(s) || s.Length <= max ? s : s[..(max - 1)] + "…";
 
     // Run an action on the next dispatcher turn — lets a just-clicked context menu finish
     // closing before we open the naming flyout on the same anchor.
@@ -1423,25 +1526,11 @@ public sealed partial class MainWindow
 
     private void CopyTextToClipboard(string text)
     {
-        _selfClipboardWrite = true; // 标记：随后的 ContentChanged 是我们自己写的（复制路径），别清内部剪贴板
+        ++_clipboardWriteVersion;
         var pkg = new DataPackage();
         pkg.SetText(text);
         Clipboard.SetContent(pkg);
-    }
-
-    // 系统剪贴板被外部改变（用户在资源管理器/别处复制了新东西）→ 作废 Mica 内部剪贴板，
-    // 让「最新一次复制」生效。否则内部剪贴板复制后永不清空，本会话内会一直盖过系统剪贴板的外部文件。
-    // 自身写剪贴板（复制路径）用 _selfClipboardWrite 排除。订阅在 MainWindow 构造函数。
-    private bool _selfClipboardWrite;
-    private void OnSystemClipboardChanged(object? sender, object e)
-    {
-        if (_selfClipboardWrite) { _selfClipboardWrite = false; return; }
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            _clipboardAbs = [];
-            _clipboardSrcRoot = null;
-            _clipboardCut = false;
-        });
+        Clipboard.Flush();
     }
 
     // Open the current notebook's folder itself in Explorer (no /select).
@@ -1461,6 +1550,19 @@ public sealed partial class MainWindow
         var full = _fileService.ResolveFullPath(node.RelPath);
         if (full is null || !Directory.Exists(full)) return;
         var nb = _settings.AddOrGetNotebook(full);
+        node.IsNotebook = true;
+        if (_settings.NewNotebookEntry == 1) ActivateNotebook(nb);
+        else NavigateTo(new ViewState(ViewKind.Detail, nb.Id));
+    }
+
+    private void SetCurrentFolderAsNotebook()
+    {
+        var full = _fileService.CurrentFolder;
+        if (full is null || !Directory.Exists(full)) return;
+        var nb = _settings.AddOrGetNotebook(full);
+        UpdateRootRowIcon(true);
+        VaultNameText.Text = nb.Name;
+        UpdateVaultNameVisibility();
         if (_settings.NewNotebookEntry == 1) ActivateNotebook(nb);
         else NavigateTo(new ViewState(ViewKind.Detail, nb.Id));
     }
@@ -1499,22 +1601,6 @@ public sealed partial class MainWindow
 
     // --- Tab sync helpers ---
 
-    private void RetargetOpenTab(string oldRel, string newRel)
-    {
-        // Tabs are keyed by absolute path; translate the renamed node's rel paths first.
-        if (_fileService.ResolveFullPath(oldRel) is not { } oldFull ||
-            _fileService.ResolveFullPath(newRel) is not { } newFull) return;
-        foreach (var item in EditorTabs.TabItems)
-        {
-            if (item is TabViewItem { Tag: string tag } tab && tag == oldFull)
-            {
-                tab.Tag = newFull;
-                tab.Header = Path.GetFileName(newFull);
-            }
-        }
-        PersistOpenTabs();
-    }
-
     // 该笔记（relPath）当前是否已在某个标签里打开（标签 token 是绝对路径）。供右键「关闭」入口判断显隐。
     private bool IsNoteOpen(string relPath)
     {
@@ -1527,11 +1613,18 @@ public sealed partial class MainWindow
     private void CloseTabsUnder(string relPath, bool isDirectory)
     {
         if (_fileService.ResolveFullPath(relPath) is not { } full) return;
+        CloseTabsUnderAbsolute(full, isDirectory);
+    }
+
+    // 保存目标目录树也可操作非当前笔记本；标签 token 本来就是绝对路径，因此共用同一关闭逻辑。
+    private void CloseTabsUnderAbsolute(string full, bool isDirectory)
+    {
         var prefix = full + Path.DirectorySeparatorChar;
         var toRemove = EditorTabs.TabItems
             .OfType<TabViewItem>()
             .Where(t => t.Tag is string tag &&
-                        (tag == full || (isDirectory && tag.StartsWith(prefix, StringComparison.Ordinal))))
+                        (string.Equals(tag, full, StringComparison.OrdinalIgnoreCase)
+                         || (isDirectory && tag.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))))
             .ToList();
         foreach (var tab in toRemove) EditorTabs.TabItems.Remove(tab);
         UpdateEditorChrome(); // 标签数变了，刷新编辑区/空状态显隐

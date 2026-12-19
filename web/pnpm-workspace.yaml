@@ -7,3 +7,5 @@ overrides:
   mdast-util-to-markdown: ^2.1.2
   # katex 统一 0.17，避免 plugin-math 用的 JS 与 main.ts 引入的 CSS 版本错位。
   katex: ^0.17.0
+patchedDependencies:
+  '@milkdown/transformer@7.21.1': patches/@milkdown__transformer@7.21.1.patch

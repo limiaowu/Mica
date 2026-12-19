@@ -29,7 +29,7 @@ public sealed partial class MainWindow
     private const int NameMaxLength = 20;
     private const int DescMaxLength = 200;
 
-    // "进入笔记本"/双击/详情页都走这里：point the FileService at its folder (refreshing the
+    // "打开笔记本"/双击/详情页都走这里：point the FileService at its folder (refreshing the
     // tree and tabs via FolderChanged), mark it active, and switch to the editor.
     private void ActivateNotebook(Notebook nb)
     {
@@ -48,22 +48,17 @@ public sealed partial class MainWindow
 
     // Title-bar notebook switcher: rebuild the dropdown each time it opens so it always
     // reflects the current registry + active notebook. One toggle item per notebook;
-    // picking a different one activates it (same path as 双击/进入笔记本).
+    // picking a different one activates it (same path as 双击/打开笔记本).
     private void VaultSwitcherFlyout_Opening(object sender, object e)
     {
         VaultSwitcherFlyout.Items.Clear();
-        if (_settings.Notebooks.Count == 0)
-        {
-            VaultSwitcherFlyout.Items.Add(new MenuFlyoutItem { Text = "（没有笔记本）", IsEnabled = false });
-            return;
-        }
-        var activeId = _settings.ActiveNotebook?.Id;
+        var activeId = CurrentWorkspaceNotebook?.Id;
         var previewTemplate = (DataTemplate)((FrameworkElement)Content).Resources["NotebookPreviewTemplate"];
         foreach (var nb in _settings.Notebooks)
         {
             var captured = nb;
-            var item = new ToggleMenuFlyoutItem { Text = nb.Name, IsChecked = nb.Id == activeId };
-            item.Click += (_, _) => { if (captured.Id != _settings.ActiveNotebook?.Id) ActivateNotebook(captured); };
+            var item = new ToggleMenuFlyoutItem { Text = nb.Name, IsChecked = nb.Id == activeId, Icon = Mica.Controls.FileIcons.Create("notebook") };
+            item.Click += (_, _) => { if (captured.Id != CurrentWorkspaceNotebook?.Id) ActivateNotebook(captured); };
 
             // Hover preview: reuse the notebook-card visuals inside a borderless tooltip,
             // shown to the right so it doesn't cover the menu list.
@@ -79,6 +74,17 @@ public sealed partial class MainWindow
 
             VaultSwitcherFlyout.Items.Add(item);
         }
+        var folders = _settings.RecentFolders.Where(path => _settings.FindNotebookByPath(path) is null).ToArray();
+        if (folders.Length > 0)
+        {
+            if (VaultSwitcherFlyout.Items.Count > 0) VaultSwitcherFlyout.Items.Add(new MenuFlyoutSeparator());
+            VaultSwitcherFlyout.Items.Add(new MenuFlyoutItem { Text = "最近文件夹", IsEnabled = false });
+            foreach (var path in folders) VaultSwitcherFlyout.Items.Add(CreateShortcutMenuItem(new PathShortcut(path, true)));
+        }
+        if (VaultSwitcherFlyout.Items.Count > 0) VaultSwitcherFlyout.Items.Add(new MenuFlyoutSeparator());
+        var open = new MenuFlyoutItem { Text = "打开文件夹", Icon = Mica.Controls.FileIcons.Create("openFolder") };
+        open.Click += async (_, _) => await OpenFolderAsync();
+        VaultSwitcherFlyout.Items.Add(open);
     }
 
     // 标题栏切换器名（VaultNameText）与侧栏工作区头（SidebarNotebookName）是命令式赋值的——
@@ -86,7 +92,7 @@ public sealed partial class MainWindow
     // 所以卡片会变、这两处不会）。故重命名/编辑「当前活动笔记本」后需手动刷新这两处。
     private void RefreshActiveNotebookChrome(Notebook nb)
     {
-        if (_settings.ActiveNotebook?.Id != nb.Id) return;
+        if (CurrentWorkspaceNotebook?.Id != nb.Id) return;
         VaultNameText.Text = nb.Name;
         UpdateSidebarHeader();
     }
@@ -94,7 +100,7 @@ public sealed partial class MainWindow
     private async Task RenameNotebookAsync(Notebook nb)
     {
         var box = new TextBox { Text = nb.Name, SelectionStart = nb.Name.Length, MaxLength = NameMaxLength };
-        var dialog = new ContentDialog
+        var dialog = new Mica.Controls.CompactContentDialog
         {
             Title = "重命名笔记本",
             Content = box,
@@ -122,7 +128,9 @@ public sealed partial class MainWindow
     private async Task ShowNotebookFormAsync(Notebook? existing)
     {
         var isNew = existing is null;
-        string? coverPath = existing?.CoverImagePath;
+        var coverId = existing?.Id ?? Guid.NewGuid().ToString("N");
+        using var coverForm = new Mica.Controls.NotebookCoverForm(existing, PickImagePathAsync);
+        NotebookCoverService.Files? coverFiles = null;
         // For a new notebook, seed the parent dir from the saved default (if it still
         // exists) so the user usually doesn't have to browse at all.
         string? parentLocation = isNew && !string.IsNullOrEmpty(_settings.DefaultParentDir)
@@ -256,7 +264,7 @@ public sealed partial class MainWindow
         {
             Header = isNew ? "存放位置" : "存放位置（改这里会迁移整个笔记本）",
             IsReadOnly = true,
-            PlaceholderText = "选择一个文件夹…",
+            PlaceholderText = "选择一个文件夹",
             Text = existing?.Path ?? parentLocation ?? "",
         };
         var browseBtn = new Button
@@ -302,28 +310,6 @@ public sealed partial class MainWindow
         subfolderToggle.Toggled += (_, _) => UpdatePreview();
         UpdatePreview();
 
-        var coverText = new TextBlock
-        {
-            Text = coverPath is null ? "未选择" : System.IO.Path.GetFileName(coverPath),
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        var pickCoverBtn = new Button { Content = "选择图片" };
-        var clearCoverBtn = new Button { Content = "移除" };
-        pickCoverBtn.Click += async (_, _) =>
-        {
-            var p = await PickImagePathAsync();
-            if (p is not null) { coverPath = p; coverText.Text = System.IO.Path.GetFileName(p); }
-        };
-        clearCoverBtn.Click += (_, _) => { coverPath = null; coverText.Text = "未选择"; };
-        var coverRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        coverRow.Children.Add(pickCoverBtn);
-        coverRow.Children.Add(clearCoverBtn);
-        coverRow.Children.Add(coverText);
-        var coverGroup = new StackPanel { Spacing = 4 };
-        coverGroup.Children.Add(new TextBlock { Text = "封面（可选）", FontSize = 12 });
-        coverGroup.Children.Add(coverRow);
-
         var descBox = new TextBox
         {
             Header = $"简介（可选，{DescMaxLength} 字以内）",
@@ -331,7 +317,7 @@ public sealed partial class MainWindow
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
             Height = 110,
-            PlaceholderText = "写点简介…",
+            PlaceholderText = "写点简介",
             MaxLength = DescMaxLength, // 限制简介长度
         };
         // 简介实时字数计数（同名称：硬限制走 MaxLength，这里只做可见反馈）。
@@ -356,31 +342,80 @@ public sealed partial class MainWindow
             Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["SystemFillColorCriticalBrush"],
         };
 
-        var panel = new StackPanel { Spacing = 12, Width = 440 };
+        var panel = new StackPanel { Spacing = 12 };
         panel.Children.Add(nameGroup);
         panel.Children.Add(locGrid);
         panel.Children.Add(subfolderToggle);
         panel.Children.Add(previewGroup);
         panel.Children.Add(conflictBar);
-        panel.Children.Add(coverGroup);
+        panel.Children.Add(coverForm);
         panel.Children.Add(descGroup);
         panel.Children.Add(errorText);
 
-        var dialog = new ContentDialog
+        // 宽窗口左侧填写信息、右侧显示完整卡片；窄窗口按阅读顺序堆叠。
+        var formLayout = new Grid { ColumnSpacing = 28, RowSpacing = 20 };
+        formLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        formLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        formLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        formLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        formLayout.Children.Add(panel);
+        var previewPanel = new StackPanel { Spacing = 12, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Top };
+        previewPanel.Children.Add(new TextBlock { Text = "卡片预览", FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        previewPanel.Children.Add(coverForm.PreviewCard);
+        formLayout.Children.Add(previewPanel);
+        void RefreshFormLayout()
+        {
+            formLayout.Width = Math.Max(280, Math.Min(820, Content.XamlRoot.Size.Width - 112));
+            var wide = formLayout.Width >= 720;
+            formLayout.ColumnDefinitions[1].Width = wide ? GridLength.Auto : new GridLength(0);
+            Grid.SetColumn(previewPanel, wide ? 1 : 0);
+            Grid.SetRow(previewPanel, wide ? 0 : 1);
+        }
+        RefreshFormLayout();
+        coverForm.UpdatePreviewText(nameBox.Text, descBox.Text);
+        nameBox.TextChanged += (_, _) => coverForm.UpdatePreviewText(nameBox.Text, descBox.Text);
+        descBox.TextChanged += (_, _) => coverForm.UpdatePreviewText(nameBox.Text, descBox.Text);
+
+        var dialog = new Mica.Controls.CompactContentDialog
         {
             Title = isNew ? "新建笔记本" : "编辑笔记本信息",
-            Content = new ScrollViewer { Content = panel, HorizontalScrollMode = ScrollMode.Disabled },
+            Content = new ScrollViewer { Content = formLayout, HorizontalScrollMode = ScrollMode.Disabled },
             PrimaryButtonText = isNew ? "创建" : "保存",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Content.XamlRoot,
         };
         formDialog = dialog;
+        dialog.Resources["ContentDialogMaxWidth"] = 1120d;
+        coverForm.Attach(dialog);
         RefreshConflict(); // 初始按已选目录决定「创建」是否可用（含直接打开表单时种子目录已是笔记本的情况）
+
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            if (args.Cancel || coverForm.IsEditing || coverForm.IsBusy || nameBox.Text.Trim().Length == 0
+                || (isNew && string.IsNullOrEmpty(parentLocation))) return;
+            var deferral = args.GetDeferral();
+            var formContent = (Control)dialog.Content;
+            formContent.IsEnabled = false;
+            try
+            {
+                if (coverFiles is not null) NotebookCoverService.Cleanup([coverFiles.Display, coverFiles.Source], _settings.Notebooks);
+                coverFiles = await coverForm.InstallAsync(coverId);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "Could not install notebook cover");
+                errorText.Text = "封面保存失败，请检查磁盘空间和目录权限后重试。";
+                errorText.Visibility = Visibility.Visible;
+                args.Cancel = true;
+            }
+            finally { formContent.IsEnabled = true; deferral.Complete(); }
+        };
 
         // Validate without closing on failure.
         dialog.Closing += (_, args) =>
         {
+            if (args.Cancel || coverForm.IsEditing) return;
             if (args.Result != ContentDialogResult.Primary) return;
             if (nameBox.Text.Trim().Length == 0)
             {
@@ -392,7 +427,17 @@ public sealed partial class MainWindow
             }
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var xamlRoot = Content.XamlRoot;
+        void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => RefreshFormLayout();
+        xamlRoot.Changed += OnRootChanged;
+        ContentDialogResult result;
+        try { result = await dialog.ShowAsync(); }
+        finally { xamlRoot.Changed -= OnRootChanged; }
+        if (result != ContentDialogResult.Primary)
+        {
+            if (coverFiles is not null) NotebookCoverService.Cleanup([coverFiles.Display, coverFiles.Source], _settings.Notebooks);
+            return;
+        }
 
         var newName = nameBox.Text.Trim();
         var desc = descBox.Text.Trim();
@@ -407,34 +452,66 @@ public sealed partial class MainWindow
 
                 // 防御性兜底：冲突时「创建」按钮已被 RefreshConflict 禁用，正常走不到这；
                 // 万一并发变化导致目录已是笔记本，直接放弃，不重复创建。
-                if (_settings.FindNotebookByPath(fullPath) is not null) return;
+                if (_settings.FindNotebookByPath(fullPath) is not null)
+                {
+                    if (coverFiles is not null) NotebookCoverService.Cleanup([coverFiles.Display, coverFiles.Source], _settings.Notebooks);
+                    return;
+                }
 
                 Directory.CreateDirectory(fullPath); // no-op when the folder already exists
                 // Remember the choice as the new default (single write on confirm).
                 _settings.CreateInNewSubfolder = subfolderToggle.IsOn;
                 var nb = _settings.AddOrGetNotebook(fullPath);
+                nb.Id = coverId;
                 nb.Name = newName;
                 nb.Description = desc;
-                nb.CoverImagePath = coverPath;
-                _settings.Save();
+                if (coverFiles is not null)
+                {
+                    nb.CoverImagePath = coverFiles.Display;
+                    nb.CoverSourcePath = coverFiles.Source;
+                    nb.CoverCrop = coverFiles.Crop;
+                }
+                if (!_settings.TrySave())
+                {
+                    _settings.RemoveNotebook(nb);
+                    throw new IOException("无法保存笔记本设置，请检查用户数据目录的空间与权限。");
+                }
                 if (NotebookHomeView.Visibility == Visibility.Visible) ShowHomeInternal();
                 NavigateTo(new ViewState(ViewKind.Detail, nb.Id));
             }
             catch (Exception ex)
             {
                 Log.Error(ex, "Failed to create notebook");
+                if (coverFiles is not null) NotebookCoverService.Cleanup([coverFiles.Display, coverFiles.Source], _settings.Notebooks);
+                await ShowMessageAsync("创建失败", ex.Message);
             }
         }
         else
         {
-            existing!.Name = newName;
-            existing.Description = desc;
-            existing.CoverImagePath = coverPath;
-            _settings.Save();
-            RefreshActiveNotebookChrome(existing); // 同步标题栏切换器/侧栏头
+            var nb = existing!;
+            var oldName = nb.Name; var oldDescription = nb.Description;
+            var oldCover = nb.CoverImagePath; var oldSource = nb.CoverSourcePath; var oldCrop = nb.CoverCrop;
+            nb.Name = newName;
+            nb.Description = desc;
+            if (coverForm.Changed)
+            {
+                nb.CoverImagePath = coverFiles?.Display;
+                nb.CoverSourcePath = coverFiles?.Source;
+                nb.CoverCrop = coverFiles?.Crop;
+            }
+            if (!_settings.TrySave())
+            {
+                nb.Name = oldName; nb.Description = oldDescription;
+                nb.CoverImagePath = oldCover; nb.CoverSourcePath = oldSource; nb.CoverCrop = oldCrop;
+                if (coverFiles is not null) NotebookCoverService.Cleanup([coverFiles.Display, coverFiles.Source], _settings.Notebooks);
+                await ShowMessageAsync("保存失败", "无法保存笔记本设置，原有信息和封面已保留。请检查用户数据目录的空间与权限。");
+                return;
+            }
+            NotebookCoverService.Cleanup([oldCover, oldSource], _settings.Notebooks);
+            RefreshActiveNotebookChrome(nb); // 同步标题栏切换器/侧栏头
             // 选了新位置 → 迁移整个笔记本文件夹（含图）到新路径（带进度、阻断编辑）。
             if (editMigrateTarget is not null)
-                await MigrateNotebookAsync(existing, editMigrateTarget);
+                await MigrateNotebookAsync(nb, editMigrateTarget);
         }
     }
 
@@ -446,13 +523,14 @@ public sealed partial class MainWindow
         if (PathsEqual(oldRoot, newRoot)) return;
         if (IsPathUnder(oldRoot, newRoot)) { await ShowMessageAsync("无法迁移", "不能把笔记本迁移到它自己的子目录里。"); return; }
         if (Directory.Exists(newRoot)) { await ShowMessageAsync("无法迁移", $"目标已存在同名文件夹：\n{newRoot}"); return; }
+        if (!await FlushActiveEditorBeforePathChangeAsync(oldRoot, isDir: true)) return;
 
         var bar = new ProgressBar { Minimum = 0, Maximum = 1, Width = 320, IsIndeterminate = true };
-        var status = new TextBlock { Text = "正在迁移，请勿关闭…", FontSize = 12, Margin = new Thickness(0, 8, 0, 0) };
+        var status = new TextBlock { Text = "正在迁移，请勿关闭", FontSize = 12, Margin = new Thickness(0, 8, 0, 0) };
         var panel = new StackPanel { Spacing = 4 };
         panel.Children.Add(bar);
         panel.Children.Add(status);
-        var dlg = new ContentDialog { Title = "迁移笔记本", Content = panel, XamlRoot = Content.XamlRoot };
+        var dlg = new Mica.Controls.CompactContentDialog { Title = "迁移笔记本", Content = panel, XamlRoot = Content.XamlRoot };
         var progress = new Progress<double>(v => { bar.IsIndeterminate = false; bar.Value = v; });
         var wasActive = PathsEqual(_fileService.CurrentFolder, oldRoot);
 
@@ -463,18 +541,17 @@ public sealed partial class MainWindow
             await _fileService.MigrateFolderAsync(oldRoot, newRoot, progress);
             nb.Path = newRoot;
             _settings.Save();
-            RetargetTabsUnder(oldRoot, newRoot, isDir: true); // 打开的标签 token：oldRoot→newRoot
+            var activeMoved = await RetargetTabsUnderAsync(oldRoot, newRoot, isDir: true); // 打开的标签 token：oldRoot→newRoot
             if (wasActive)
             {
                 _fileService.OpenFolder(newRoot); // 重载树 + 重挂监视（迁移时已停）
-                // 重载当前标签内容：让 web 按笔记新绝对路径重算图片显示 URL（旧 URL 指向已移走的路径）。
-                if (EditorTabs.SelectedItem is TabViewItem { Tag: string tok })
-                {
-                    var body = await _fileService.ReadFileAsync(tok);
-                    _ipcRouter.SendNotification("editor.load", new { relPath = tok, body });
-                    SetActiveFile(tok);
-                }
                 RefreshActiveNotebookChrome(nb);
+            }
+            if (activeMoved is not null)
+            {
+                // 迁移可能改写图片路径；会话身份先由 RetargetTabsUnder 迁好，再从新路径重读。
+                SetActiveFile(activeMoved);
+                await ReloadOpenTabAsync(activeMoved);
             }
         }
         catch (Exception ex) { failure = ex; Log.Error(ex, "Migrate notebook failed: {Old} -> {New}", oldRoot, newRoot); }
@@ -495,7 +572,7 @@ public sealed partial class MainWindow
 
     private async Task ShowMessageAsync(string title, string message)
     {
-        var dlg = new ContentDialog { Title = title, Content = message, CloseButtonText = "知道了", XamlRoot = Content.XamlRoot };
+        var dlg = new Mica.Controls.CompactContentDialog { Title = title, Content = message, CloseButtonText = "知道了", XamlRoot = Content.XamlRoot };
         await dlg.ShowAsync();
     }
 
@@ -575,7 +652,7 @@ public sealed partial class MainWindow
         };
         var noun = targets.Count == 1 ? "笔记本" : $"{targets.Count} 个笔记本";
 
-        var dialog = new ContentDialog
+        var dialog = new Mica.Controls.CompactContentDialog
         {
             Title = $"{action}{noun}",
             Content = $"将{action} {names}{detail}",
@@ -665,7 +742,7 @@ public sealed partial class MainWindow
         });
         panel.Children.Add(nameLine);
 
-        var dialog = new ContentDialog
+        var dialog = new Mica.Controls.CompactContentDialog
         {
             Title = "笔记本已存在",
             Content = panel,
@@ -680,7 +757,7 @@ public sealed partial class MainWindow
 
     private async Task ShowNotebookMissingAsync(Notebook nb)
     {
-        var dialog = new ContentDialog
+        var dialog = new Mica.Controls.CompactContentDialog
         {
             Title = "找不到文件夹",
             Content = $"「{nb.Name}」的文件夹不存在或已被移动：\n{nb.Path}\n\n是否从列表中移除？",

@@ -9,7 +9,6 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.ApplicationModel.DataTransfer;
-using Windows.Graphics;
 using Windows.Storage.Pickers;
 using Mica.Models;
 using Mica.Services;
@@ -22,13 +21,16 @@ namespace Mica;
 // Part of the MainWindow partial class. Fullscreen/always-on-top/about + Win32 min-size subclass.
 public sealed partial class MainWindow
 {
-
     private void OnToggleFullscreen(object sender, RoutedEventArgs e)
     {
         if (_appWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen)
+        {
             _appWindow.SetPresenter(AppWindowPresenterKind.Default);
+        }
         else
+        {
             _appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+        }
     }
 
     private void OnToggleAlwaysOnTop(object sender, RoutedEventArgs e)
@@ -42,12 +44,29 @@ public sealed partial class MainWindow
 
     // --- Menu: Help ---
 
+    private void OnOpenDevTools(object sender, RoutedEventArgs e)
+    {
+        if (!InEditorView) return;
+        EditorHost.OpenDevTools();
+    }
+
     private async void OnAbout(object sender, RoutedEventArgs e)
     {
+        // 使用原生链接按钮，由系统默认浏览器打开项目主页。
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new TextBlock { Text = $"Mica — Markdown 笔记应用\n版本 {AppPaths.VersionText}" });
+        content.Children.Add(new HyperlinkButton
+        {
+            Content = "GitHub · limiaowu/Mica",
+            NavigateUri = new Uri("https://github.com/limiaowu/Mica"),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Padding = new Thickness(0)
+        });
+
         var dialog = new ContentDialog
         {
             Title = "关于 Mica",
-            Content = "Mica — Markdown 笔记应用\n版本 0.1.0",
+            Content = content,
             CloseButtonText = "确定",
             XamlRoot = Content.XamlRoot
         };

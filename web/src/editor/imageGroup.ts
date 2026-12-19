@@ -1,22 +1,21 @@
-// 图片组容器节点（第四期）。设计见 docs/图片功能计划.md「第四期」与 CLAUDE.md。
+import { pasteImageClipboard } from './nativeClipboard';
+// 图片组容器节点。
 //
-// **架构（2026-06 第三轮定稿：原子 + 行内）**：imageGroup 是**行内原子节点（inline atom）**，子图存在节点的 `images`
+// **架构（2026-08：原子 + 块级）**：imageGroup 是**块级原子节点**，子图存在节点的 `images`
 //   属性里（`ImageAttrs[]`），**不是 ProseMirror 子节点**。NodeView 自己掌管内部 DOM（每张图一个
 //   `createImageRenderer()`，与独立图共用同一套裁剪/翻转/圆角/显示管道）。
-// 为什么 atom + inline（两次 pivot 后的最终形态）：
+// 为什么 atom + block：
 //   · **atom**（无内部内容）：文本光标永不落进组内/组末尾，flex 坐标错乱（卡最右、组内游离光标）从构造上消失；
 //     容器自掌 DOM 后，多行画廊（可上现成库）、多选、拖拽排序、磁吸都好做。
-//   · **inline**（而非块级）：与单图（image，行内 atom）同构——容器活在一个段落里，组前=段落 offset 0、组后=offset 1，
-//     于是「删容器前/后的空行」完全交给 PM 原生段落合并（块级 atom 做不到→才有「退格选中容器/光标跳下一行」的反直觉）；
-//     且段落是 textblock，容器与上方表格/块之间不再产生横向 gapCursor。独占一行（组旁打字→另起一行）复用 createEditor
-//     里给单图写的那套独占逻辑（image/imageGroup 一视同仁，见 isImageLikeNode）。
+//   · **block**：与代码、公式、表格使用同一套 BlockEdgeSelection，源码不再需要用空段落
+//     托住图册，因此不会在列表标记与图册之间反复增殖空行。
 // 排版（Option B：用户掌控的行）：images 扁平存（选区/裁剪/翻转/删除/多选全沿用扁平 index，零改动），行结构另存
 //   `rows: number[]`（每行图数，Σ==图数；一行=扁平数组的连续切片）。NodeView 把图 wrap 按 rows 分装进多个
-//   `.mica-gallery-row`（容器 flex-column 堆叠）；每行 nowrap + 每图 `flex-grow=宽高比`（renderer 加载后写）→ 行内各图
+//   `.mica-gallery-row`（普通块根内逐行堆叠）；每行 nowrap + 每图 `flex-grow=宽高比`（renderer 加载后写）→ 行内各图
 //   等高、整行填满（每行都填满，含末行）。用户拖图改行结构（拖到行间/顶/底=新建行）；工具条两个快捷按钮：单行(rows=[N])
 //   / 自动排序(autoArrangeRows 按宽高比 DP 最优分行)。后续可加 carousel 轮播 / magnetic 磁吸。
 // 序列化：`<div data-mica-gallery data-rows="3,2">…<img>…</div>`（沿用表格「整块 HTML + remark 往返」；remark 把这块
-//   div html 包进 paragraph，行内节点才认领得到——见 transformTree）。旧图册（无 data-rows）→ normalizeRows 回退单行。
+//   div html 直接转为块节点——见 transformTree）。旧图册（无 data-rows）→ normalizeRows 回退单行。
 import type { Node as ProseNode, Schema } from '@milkdown/prose/model';
 import type { NodeView, EditorView } from '@milkdown/prose/view';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
@@ -25,7 +24,8 @@ import { $nodeSchema, $prose, $remark } from '@milkdown/utils';
 import { serializeImg, parseImgHtml, createImageRenderer } from './imageNode';
 import type { ImageAttrs } from './imageNode';
 import { notify } from '../ipc/bridge';
-import { startImageDrag, galleryRegistry } from './imageDrag';
+import { singleSelectedBoundaryBlock } from './core/blockBoundary';
+import { galleryRegistry, startImageGroupDrag } from './imageDrag';
 
 // ===== 行结构（Option B：用户掌控的行）=====
 // images 扁平存（选区/裁剪/翻转/删除/多选全沿用扁平 index，零改动），行结构另存 rows:number[]=每行图数。一行 = 扁平
@@ -36,6 +36,25 @@ export function normalizeRows(images: ImageAttrs[], rows: unknown): number[] {
   const arr = Array.isArray(rows) ? (rows as unknown[]).map((x) => Math.floor(Number(x) || 0)).filter((x) => x > 0) : [];
   const sum = arr.reduce((a, b) => a + b, 0);
   return sum === n && arr.length > 0 ? arr : [n]; // 不一致/空 → 单行兜底（删除/插入路径都会主动维护 rows、不会走到这）
+}
+
+// 浮动工具条和原生右键菜单共用排列命令，避免两处各维护一套布局算法。
+export function setGalleryLayout(view: EditorView, pos: number, action: 'oneRow' | 'auto' | 'frameless'): boolean {
+  const node = view.state.doc.nodeAt(pos);
+  if (node?.type.name !== 'imageGroup') return false;
+  const dom = view.nodeDOM(pos) as HTMLElement | null;
+  const images = node.attrs.images as ImageAttrs[];
+  const attrs = { ...node.attrs };
+  if (action === 'frameless') attrs.frameless = !attrs.frameless;
+  else if (action === 'oneRow') attrs.rows = images.length ? [images.length] : [];
+  else {
+    const wraps = dom ? Array.from(dom.querySelectorAll<HTMLElement>('.mica-image-wrap')) : [];
+    const aspects = images.map((_, index) => Number.parseFloat(wraps[index]?.style.getPropertyValue('--mica-aspect') ?? '') || 1.5);
+    attrs.rows = autoArrangeRows(aspects, (dom?.clientWidth || 600) - 12);
+  }
+  const tr = view.state.tr.setNodeMarkup(pos, undefined, attrs);
+  view.dispatch(tr.setSelection(NodeSelection.create(tr.doc, pos)));
+  return true;
 }
 // images + rows → 二维网格（每行一个数组）。
 export function toGrid(images: ImageAttrs[], rows: number[]): ImageAttrs[][] {
@@ -109,12 +128,17 @@ export function autoArrangeRows(aspects: number[], containerWidth: number, ideal
 
 // 默认子图属性（src 之外全默认）。导出供 createEditor 往「已选中的容器」追加图时复用。
 export function defaultImage(src: string): ImageAttrs {
-  return { src, alt: '', title: null, width: null, align: null, radius: null, border: null, crop: null, flipH: false, flipV: false };
+  return { src, alt: '', title: null, caption: '', width: null, align: null, radius: null, border: null, crop: null, flipH: false, flipV: false };
 }
 
 // ===== 从 `<div data-mica-gallery>…</div>` HTML 串解析出容器属性 =====
 // 行结构存 data-rows="3,2"（每行图数）。旧图册（只有 data-layout、无 data-rows）→ normalizeRows 回退单行。
-function parseGroupHtml(html: string): { rows: number[]; frameless: boolean; images: ImageAttrs[] } {
+function parseGroupHtml(html: string): { rows: number[]; frameless: boolean; caption: string; images: ImageAttrs[] } {
+  // template 内容不加载图片；普通离屏 div 仍会请求原始 src，产生错误的页面相对地址。
+  const shell = document.createElement('template');
+  shell.innerHTML = html;
+  const root = shell.content.querySelector('[data-mica-gallery]') as HTMLElement | null;
+  const caption = root?.getAttribute('data-caption') ?? '';
   const frameless = /\bdata-frameless\b/i.test(html);
   const images: ImageAttrs[] = [];
   const re = /<img\b[^>]*>/gi;
@@ -125,21 +149,26 @@ function parseGroupHtml(html: string): { rows: number[]; frameless: boolean; ima
   }
   const rowsAttr = /data-rows\s*=\s*"([^"]*)"/i.exec(html)?.[1] || '';
   const rows = normalizeRows(images, rowsAttr.split(',').map((x) => Number(x)));
-  return { rows, frameless, images };
+  return { rows, frameless, caption, images };
 }
 
 // ===== 序列化：imageGroup PM 节点 → `<div data-mica-gallery data-rows="3,2">…<img>…</div>`（markdown）=====
+function escapeGroupAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 function serializeGroup(node: ProseNode): string {
   const images = (node.attrs.images as ImageAttrs[]) || [];
   const rows = normalizeRows(images, node.attrs.rows);
   const frameless = node.attrs.frameless ? ' data-frameless' : '';
-  return `<div data-mica-gallery data-rows="${rows.join(',')}"${frameless}>${images.map(serializeImg).join('')}</div>`;
+  const caption = String(node.attrs.caption ?? '');
+  const captionAttr = caption ? ` data-caption="${escapeGroupAttr(caption)}"` : '';
+  return `<div data-mica-gallery data-rows="${rows.join(',')}"${frameless}${captionAttr}>${images.map(serializeImg).join('')}</div>`;
 }
 
-// ===== 节点 schema（行内原子；子图存 images 属性）=====
+// ===== 节点 schema（块级原子；子图存 images 属性）=====
 export const imageGroupNode = $nodeSchema('imageGroup', () => ({
-  inline: true,      // 行内：活在段落里，组前/后是段落 offset 0/1 → 删空行走 PM 原生段落合并、无 gapCursor（与单图同构）
-  group: 'inline',
+  group: 'block',
   atom: true,        // 叶子节点：无内部内容、无内部光标位（这是修一票光标 bug 的关键）
   marks: '',
   selectable: true,
@@ -149,13 +178,14 @@ export const imageGroupNode = $nodeSchema('imageGroup', () => ({
     rows: { default: [] as number[] },   // 每行图数（Σ==images.length）；空=按单行渲染
     images: { default: [] as ImageAttrs[] },
     frameless: { default: false },
+    caption: { default: '' },
   },
   parseDOM: [
     {
       tag: 'div[data-mica-gallery]',
       getAttrs: (dom: HTMLElement) => {
-        const { rows, frameless, images } = parseGroupHtml(dom.outerHTML);
-        return { rows, frameless, images };
+        const { rows, frameless, caption, images } = parseGroupHtml(dom.outerHTML);
+        return { rows, frameless, caption, images };
       },
     },
   ],
@@ -166,15 +196,16 @@ export const imageGroupNode = $nodeSchema('imageGroup', () => ({
     div.setAttribute('data-mica-gallery', '');
     div.setAttribute('data-rows', normalizeRows((node.attrs.images as ImageAttrs[]) || [], node.attrs.rows).join(','));
     if (node.attrs.frameless) div.setAttribute('data-frameless', '');
+    if (node.attrs.caption) div.setAttribute('data-caption', String(node.attrs.caption));
     for (const a of (node.attrs.images as ImageAttrs[]) || []) div.insertAdjacentHTML('beforeend', serializeImg(a));
     return div;
   },
   parseMarkdown: {
     match: (node) => node.type === 'mica_image_group',
     runner: (state, node, type) => {
-      const { rows, frameless, images } = parseGroupHtml(String(node.value ?? ''));
+      const { rows, frameless, caption, images } = parseGroupHtml(String(node.value ?? ''));
       // 空图册（images=[]）也认领：空容器是一等对象、可独立存在（占位态），存盘往返不丢。
-      state.addNode(type, { rows, frameless, images });
+      state.addNode(type, { rows, frameless, caption, images });
     },
   },
   toMarkdown: {
@@ -189,7 +220,28 @@ export const imageGroupNode = $nodeSchema('imageGroup', () => ({
 export function buildImageGroupNode(schema: Schema, srcs: string[]): ProseNode | null {
   const type = schema.nodes.imageGroup;
   if (!type || srcs.length === 0) return null;
-  return type.create({ rows: [srcs.length], images: srcs.map(defaultImage), frameless: false });
+  return type.create({ rows: [srcs.length], images: srcs.map(defaultImage), frameless: false, caption: '' });
+}
+
+export function placeImagesInGallery(view: EditorView, pos: number, add: ImageAttrs[], selected: number[] = []): boolean {
+  if (add.length === 0) return false;
+  const node = view.state.doc.nodeAt(pos);
+  if (!node || node.type.name !== 'imageGroup') return false;
+  const current = (node.attrs.images as ImageAttrs[]) || [];
+  // 选中子图时删除这部分，再按既定规则追加到册尾；整个操作只有一个撤销步骤。
+  const kept = removeImagesFromGroup(current, node.attrs.rows, selected);
+  const { images, rows } = insertImagesInGroup(kept.images, kept.rows, kept.images.length, add);
+  const indices = add.map((_, i) => kept.images.length + i);
+  let tr = view.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, images, rows });
+  tr = tr
+    .setSelection(NodeSelection.create(tr.doc, pos))
+    .setMeta(imageGroupActiveKey, selected.length ? { pos, index: indices[0], indices } : null)
+    .setMeta('uiEvent', 'paste')
+    .setMeta('micaPasteScope', 'gallery-content')
+    .scrollIntoView();
+  view.dispatch(tr);
+  view.focus();
+  return true;
 }
 
 // ===== 「当前激活的组内图」= 插件状态（位置随事务自动映射、选区离开自动清空）=====
@@ -240,8 +292,8 @@ export type ImageTarget =
 export function currentImageTarget(view: EditorView): ImageTarget | null {
   const a = getActiveGroupImage(view);
   if (a) return { kind: 'group', pos: a.pos, index: a.index };
-  const sel = view.state.selection;
-  if (sel instanceof NodeSelection && sel.node.type.name === 'image') return { kind: 'image', pos: sel.from };
+  const selected = singleSelectedBoundaryBlock(view.state);
+  if (selected?.node.type.name === 'image') return { kind: 'image', pos: selected.pos };
   return null;
 }
 
@@ -273,9 +325,11 @@ export function writeTargetAttrs(view: EditorView, t: ImageTarget, patch: Partia
     if (node.type.name !== 'imageGroup') return false;
     const imgs = ((node.attrs.images as ImageAttrs[]) || []).slice();
     if (t.index < 0 || t.index >= imgs.length) return false;
-    imgs[t.index] = { ...imgs[t.index], ...patch };
+    const selected = getGroupSelection(view);
+    const indices = selected?.pos === t.pos && selected.indices.includes(t.index) ? selected.indices : [t.index];
+    for (const index of indices) imgs[index] = { ...imgs[index], ...patch };
     tr = view.state.tr.setNodeMarkup(t.pos, undefined, { ...node.attrs, images: imgs });
-    tr = tr.setSelection(NodeSelection.create(tr.doc, t.pos)).setMeta(imageGroupActiveKey, { pos: t.pos, index: t.index });
+    tr = tr.setSelection(NodeSelection.create(tr.doc, t.pos)).setMeta(imageGroupActiveKey, { pos: t.pos, index: t.index, indices });
   }
   view.dispatch(opts?.scroll ? tr.scrollIntoView() : tr);
   return true;
@@ -286,7 +340,7 @@ export function targetDom(view: EditorView, t: ImageTarget): { img: HTMLImageEle
   const dom = view.nodeDOM(t.pos);
   if (!(dom instanceof HTMLElement)) return null;
   const wrap = t.kind === 'image'
-    ? (dom.classList.contains('mica-image-wrap') ? dom : null)
+    ? (dom.classList.contains('mica-image-wrap') ? dom : dom.querySelector<HTMLElement>(':scope > .mica-image-wrap'))
     : (dom.querySelector(`.mica-image-wrap[data-index="${t.index}"]`) as HTMLElement | null);
   if (!wrap) return null;
   const img = wrap.querySelector('img.mica-image') as HTMLImageElement | null;
@@ -294,8 +348,12 @@ export function targetDom(view: EditorView, t: ImageTarget): { img: HTMLImageEle
 }
 
 // 删除目标图：独立图删节点；组内图删 images[index]（删剩则激活同位下一张；删光只留空图册占位、不删容器——空图册是一等对象）。
-// 不含二次确认（确认逻辑在键盘删除路径 deleteActiveGroupImage / handleImageDelete；浮条/菜单是显式点击，直接删）。
+// 不含整册二次确认：子图删除由 deleteActiveGroupImage 管理，整册删除统一走 blockBoundary；
+// 浮条/菜单是显式点击，直接执行目标操作。
 export function deleteTarget(view: EditorView, t: ImageTarget, opts?: { scroll?: boolean }): boolean {
+  const selected = getGroupSelection(view);
+  if (t.kind === 'group' && selected?.pos === t.pos && selected.indices.length > 1)
+    return deleteGroupImages(view, t.pos, selected.indices, opts);
   const node = view.state.doc.nodeAt(t.pos);
   if (!node) return false;
   let tr;
@@ -372,7 +430,7 @@ export function deleteGroupImages(view: EditorView, pos: number, indices: number
   return true;
 }
 
-// 注：组内重排（含跨界拖出/拖入）统一由 imageDrag.ts 的 startImageDrag/performDrop 处理（见该文件）。
+// 注：组内重排与分行由 imageDrag.ts 处理；跨图册、图册与单图/正文之间不支持拖动。
 
 // 激活状态插件：apply 据 meta 设/清，并校验「选区仍是落在该容器上的 NodeSelection 且 index 合法」否则清空（多选下标越界自动过滤）；
 // decorations 给当前激活容器打一个带 spec.micaActiveIndices（选中集）的 node decoration（attrs 里塞会变的 data-aidx 以确保
@@ -442,9 +500,10 @@ function readPendingDeleteIndices(decos: readonly Decoration[] | undefined): num
 // （update 第 2 参带 deco）——这样方向键/删除等外部操作改了激活态，PM 会带新 deco 调 update，高亮即时跟上。
 export function createImageGroupNodeView() {
   return (node: ProseNode, view: EditorView, getPos: () => number | undefined, decorations?: readonly Decoration[]): NodeView => {
-    const dom = document.createElement('span'); // 行内节点 → 行内级元素；CSS .mica-image-group 设 flex-column 堆叠多行
+    const dom = document.createElement('div');
     dom.className = 'mica-image-group';
-    dom.draggable = false; // 双保险：禁原生 drag（自绘指针拖拽接管），免起手出 ⊘ 禁止图标
+    dom.draggable = false; // 双保险
+    // 禁用原生 drag，由图册内部的指针拖拽接管。
     if (node.attrs.frameless) dom.dataset.frameless = '';
 
     const renderers: ReturnType<typeof createImageRenderer>[] = [];
@@ -460,39 +519,53 @@ export function createImageGroupNodeView() {
     };
 
     // 空图册占位：无图时显示两个小按钮——「添加图片」（开文件选择器）/「粘贴」（粘剪贴板图）。点击都先选中本图册，
-    // 再通知宿主对应动作；宿主落盘后经 editor.insertImages 追加进本图册（placeImageSrcs 见选中的是 imageGroup → 追加）。
+    // 再通知宿主对应动作；宿主捕获图册会话，落盘后核对并追加。
     let placeholder: HTMLElement | null = null;
     const showPlaceholder = () => {
       if (!placeholder) {
         placeholder = document.createElement('span');
         placeholder.className = 'mica-image-group-empty';
         placeholder.contentEditable = 'false';
-        // 两个并列 WinUI3 风按钮：都是「添加图片」，区别在来源——从文件 / 从剪贴板。文案与图标区分清楚（反馈 6）。
-        const folderIcon = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 4.2a1 1 0 0 1 1-1h3l1.4 1.6h5.4a1 1 0 0 1 1 1v6.4a1 1 0 0 1-1 1h-10.2a1 1 0 0 1-1-1z"/></svg>';
-        const clipIcon = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="3.2" y="2.4" width="9.6" height="12" rx="1.4"/><rect x="5.6" y="1.2" width="4.8" height="2.6" rx="1"/></svg>';
+        // 空态使用 Fluent 式“图标 + 标题 + 说明 + 操作”层级，按钮仍只负责来源选择。
+        const galleryIcon = '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="2"/><path d="m5.5 18 4.3-4.3a1.5 1.5 0 0 1 2.1 0l1.8 1.8 1.4-1.4a1.5 1.5 0 0 1 2.1 0l3.3 3.3"/></svg>';
+        const folderIcon = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 6V4A1.5 1.5 0 0 1 3 2.5h3l2 2H13A1.5 1.5 0 0 1 14.5 6v6A1.5 1.5 0 0 1 13 13.5H3A1.5 1.5 0 0 1 1.5 12V6H6l2-1.5"/></svg>';
+        const clipIcon = '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 14H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h2m5 0h2a1 1 0 0 1 1 1v1"/><rect x="5" y="1.5" width="5" height="3" rx="1"/><rect x="8" y="7" width="6" height="7.5" rx="1"/></svg>';
         placeholder.innerHTML =
-          `<button type="button" class="mica-image-group-empty-btn" data-act="add"><span class="mica-image-group-empty-icon">${folderIcon}</span>从文件添加</button>`
-          + `<button type="button" class="mica-image-group-empty-btn" data-act="paste"><span class="mica-image-group-empty-icon">${clipIcon}</span>从剪贴板添加</button>`;
+          `<span class="mica-image-group-empty-visual">${galleryIcon}</span>`
+          + '<span class="mica-image-group-empty-title">空图册</span>'
+          + '<span class="mica-image-group-empty-hint">添加多张图片后可拖动排序和调整分行</span>'
+          + '<span class="mica-image-group-empty-actions">'
+          + `<button type="button" class="mica-image-group-empty-btn mica-primary" data-act="add"><span class="mica-image-group-empty-icon">${folderIcon}</span>从文件添加</button>`
+          + `<button type="button" class="mica-image-group-empty-btn" data-act="paste"><span class="mica-image-group-empty-icon">${clipIcon}</span>从剪贴板添加</button>`
+          + '</span>';
         placeholder.addEventListener('click', (e) => {
           e.preventDefault();
           const btn = (e.target as HTMLElement).closest('[data-act]') as HTMLElement | null;
           const act = btn?.dataset.act;
           if (!act) return;
           const pos = getPos();
-          if (pos != null) view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, pos)).setMeta(imageGroupActiveKey, null));
-          notify('host.shortcut', { action: act === 'paste' ? 'pasteImage' : 'insertImage' });
+          if (pos == null) return;
+          view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, pos)).setMeta(imageGroupActiveKey, null));
+          // 宿主文件选择/剪贴板读取是异步的，显式携带目标位置，不能依赖完成时仍保持 NodeSelection。
+          if (act === 'paste') { void pasteImageClipboard(view); return; }
+          notify('host.shortcut', {
+            action: 'insertImage',
+            targetGalleryPos: pos,
+          });
         });
       }
-      if (placeholder.parentElement !== dom) dom.appendChild(placeholder);
+      if (placeholder.parentElement !== dom) {
+        dom.insertBefore(placeholder, dom.querySelector(':scope > .mica-gallery-bar'));
+      }
     };
     const removePlaceholder = () => { placeholder?.remove(); };
 
     // 按 images 增删 renderer（扁平、按全局 index），再按 rows 分行装进 .mica-gallery-row 容器；逐个 render（src 不变不重载）。
-    // 每行 = 「nowrap + flex-grow=宽高比」→ 行内各图等高、整行填满；多行靠容器 flex-column 堆叠。
+    // 每行 = 「nowrap + flex-grow=宽高比」→ 行内各图等高、整行填满；根保持普通块盒，多行由相邻行的间距堆叠。
     const build = (n: ProseNode) => {
       const imgs = (n.attrs.images as ImageAttrs[]) || [];
       if (imgs.length === 0) {
-        while (renderers.length) renderers.pop()!.wrap.remove();
+        while (renderers.length) { const renderer = renderers.pop()!; renderer.destroy(); renderer.wrap.remove(); }
         dom.querySelectorAll(':scope > .mica-gallery-row').forEach((r) => r.remove());
         showPlaceholder();
         // 关键：清掉残留的 mica-has-active（删光/拖光最后一张前曾高亮某子图 → 该 class 留在 dom 上，会经 CSS
@@ -502,7 +575,7 @@ export function createImageGroupNodeView() {
         return;
       }
       removePlaceholder();
-      while (renderers.length > imgs.length) renderers.pop()!.wrap.remove();
+      while (renderers.length > imgs.length) { const renderer = renderers.pop()!; renderer.destroy(); renderer.wrap.remove(); }
       while (renderers.length < imgs.length) renderers.push(createImageRenderer());
       // 先把所有 wrap 摘下（保留 renderer/img、不销毁→不重载），清掉旧行容器，再按 rows 重新分行装回。
       renderers.forEach((r) => r.wrap.remove());
@@ -513,13 +586,13 @@ export function createImageGroupNodeView() {
         const rowEl = document.createElement('span');
         rowEl.className = 'mica-gallery-row';
         for (let c = 0; c < size && k < renderers.length; c++, k++) rowEl.appendChild(renderers[k].wrap);
-        dom.appendChild(rowEl);
+        dom.insertBefore(rowEl, dom.querySelector(':scope > .mica-gallery-bar'));
       }
       imgs.forEach((a, i) => { renderers[i].render(a, 'group'); renderers[i].wrap.dataset.index = String(i); });
       syncActive();
     };
     build(node);
-    if (typeof getPos === 'function') galleryRegistry.set(dom, getPos); // 登记供跨界拖拽命中本册时反查位置
+    if (typeof getPos === 'function') galleryRegistry.set(dom, getPos); // 登记供外部图片文件落到本册时反查位置
 
     // ===== 工具条（容器选中/悬浮时浮右上角；NodeView 自掌 DOM，绝对定位、不占行流）=====
     // 行结构由用户拖拽掌控，按钮只是快捷排列：单行（强制一行）/ 自动排序（按宽高比最优分行）+ 隐藏边框开关。
@@ -535,10 +608,6 @@ export function createImageGroupNodeView() {
       + '<span class="mica-gallery-bar-sep"></span>'
       + `<button type="button" class="mica-gallery-bar-btn" data-act="frameless" title="隐藏边框">${frameIcon}</button>`;
     // 各图实际显示宽高比：renderer 在 onMetrics 已把它写进 wrap 的 --mica-aspect（裁剪图按裁剪区）；未加载兜底 1.5。
-    const aspectOf = (r: ReturnType<typeof createImageRenderer>) => {
-      const v = parseFloat(r.wrap.style.getPropertyValue('--mica-aspect'));
-      return v > 0 ? v : 1.5;
-    };
     // mousedown 阶段就接管：stopPropagation 挡掉容器 mousedown 的「重设选区/起拖」，preventDefault 免失焦/落文本光标。
     bar.addEventListener('mousedown', (e) => {
       e.preventDefault();
@@ -547,16 +616,8 @@ export function createImageGroupNodeView() {
       if (!act) return;
       const pos = getPos();
       if (pos == null) return;
-      const cur = view.state.doc.nodeAt(pos);
-      if (!cur || cur.type.name !== 'imageGroup') return;
-      const imgs = (cur.attrs.images as ImageAttrs[]) || [];
-      const attrs = { ...cur.attrs };
-      if (act === 'frameless') attrs.frameless = !cur.attrs.frameless;
-      else if (act === 'oneRow') attrs.rows = imgs.length ? [imgs.length] : [];           // 强制全放一行
-      else if (act === 'auto') attrs.rows = autoArrangeRows(renderers.map(aspectOf), (dom.clientWidth || 600) - 12); // 最优分行（减容器左右 padding）
-      const tr = view.state.tr.setNodeMarkup(pos, undefined, attrs);
-      tr.setSelection(NodeSelection.create(tr.doc, pos)); // 改完仍选中容器 → 条继续显示、可连续点
-      view.dispatch(tr);
+      if (act !== 'oneRow' && act !== 'auto' && act !== 'frameless') return;
+      setGalleryLayout(view, pos, act);
       view.focus();
     });
     dom.appendChild(bar);
@@ -569,6 +630,7 @@ export function createImageGroupNodeView() {
     // Ctrl/Cmd+点击 = 切换该图进/出选中集；Shift+点击 = 从锚点到该图选连续范围（对标文件管理器多选）。
     // preventDefault 阻止 PM 在原子上做默认选区/拖拽起手，自己 dispatch → 组内永不出现文本光标。激活态由插件 + deco 反映。
     dom.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return; // 右键保留已有多选，交给菜单命中逻辑。
       const pos = getPos();
       if (pos == null) return;
       const wrapEl = (e.target as HTMLElement).closest('.mica-image-wrap') as HTMLElement | null;
@@ -605,10 +667,9 @@ export function createImageGroupNodeView() {
       view.dispatch(tr);
       view.focus();
 
-      // 拖拽：仅对「无修饰键点中某张图」启动（Ctrl/Shift 留给多选）。统一控制器 startImageDrag 接管
-      // 册内重排 / 拖出册成独立图 / 拖到别的册（超阈值才算拖、否则当普通点击）。
+      // 拖拽：仅对「无修饰键点中某张图」启动（Ctrl/Shift 留给多选），且只能在当前图册内重排/分行。
       if (idx >= 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        startImageDrag(view, e, { kind: 'group', dom, getPos, index: idx });
+        startImageGroupDrag(view, e, { dom, getPos, index: idx });
       }
     });
 
@@ -630,13 +691,17 @@ export function createImageGroupNodeView() {
       stopEvent: () => true,
       selectNode: () => { dom.classList.add('ProseMirror-selectednode'); },
       deselectNode: () => { dom.classList.remove('ProseMirror-selectednode'); }, // 激活态由插件随选区离开自动清空
-      destroy: () => { galleryRegistry.delete(dom); }, // 注销跨界拖拽登记
+      destroy: () => {
+        renderers.forEach(renderer => renderer.destroy());
+        galleryRegistry.delete(dom);
+      }, // 注销外部图片文件落点登记
     };
   };
 }
 
 // 注：原 imageGroupCleanupPlugin（删光图后连带删空壳容器）已下线——空图册现在是一等对象、可独立存在
-// （占位态，见 NodeView showPlaceholder）。删图删到空只留占位；要删整个图册得显式选中容器再删（handleImageDelete）。
+// （占位态，见 NodeView showPlaceholder）。删图删到空只留占位；要删整个图册需选中容器，
+// 再由通用块删除协议处理。
 
 // ===== remark：把 `<div data-mica-gallery>` HTML 块改成 mica_image_group 类型（供 parseMarkdown 认领）=====
 interface MdNode {
@@ -650,9 +715,6 @@ function isGroupHtml(value: unknown): boolean {
 function isGroupHtmlNode(n: MdNode): boolean {
   return n.type === 'html' && isGroupHtml(n.value);
 }
-// imageGroup 现在是**行内**节点（mica_image_group 须在 paragraph 内才认领得到），故与单图 <img> 同处理：
-//   · 块级 `<div data-mica-gallery>` html（root/blockquote/list 等块容器的直接子）→ 包成 paragraph[mica_image_group]；
-//   · 行内 `<div ...>`（理论上夹在段落文字间，实际 div 是块 html、罕见）→ 就地换成 mica_image_group。
 function groupMdNode(value: string | undefined): MdNode {
   return { type: 'mica_image_group', value };
 }
@@ -661,14 +723,31 @@ function transformTree(node: MdNode): void {
   const out: MdNode[] = [];
   for (const child of node.children) {
     if (isGroupHtmlNode(child)) {
-      out.push({ type: 'paragraph', children: [groupMdNode(child.value)] });
+      out.push(groupMdNode(child.value));
       continue;
     }
-    if (child.children) {
-      child.children = child.children.map((g) => (isGroupHtmlNode(g) ? groupMdNode(g.value) : g));
-      transformTree(child);
+    if (child.type === 'paragraph' && child.children?.some(isGroupHtmlNode)) {
+      let inline: MdNode[] = [];
+      const flushInline = () => {
+        if (inline.length) out.push({ ...child, children: inline });
+        inline = [];
+      };
+      for (const nested of child.children) {
+        if (isGroupHtmlNode(nested)) {
+          flushInline();
+          out.push(groupMdNode(nested.value));
+        } else {
+          inline.push(nested);
+        }
+      }
+      flushInline();
+      continue;
     }
+    transformTree(child);
     out.push(child);
+  }
+  if (node.type === 'listItem' && out[0]?.type !== 'paragraph') {
+    out.unshift({ type: 'paragraph', children: [] });
   }
   node.children = out;
 }

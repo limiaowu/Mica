@@ -24,16 +24,62 @@ public sealed partial class MainWindow
 {
     // --- Tabs (TabView) ---
 
+    // SelectionChanged 会跨 await 读盘；快速切换标签时，较早的慢读盘可能比新标签更晚完成。
+    // 版本号保证只有最后一次选择能向共享 WebView 提交 editor.load。
+    private readonly SemaphoreSlim _documentLoadGate = new(1, 1);
+    private TaskCompletionSource<bool>? _editorLoadCompletion;
+    private long _tabLoadVersion;
+    private long? _editorReadingVersion;
+    private string? _editorLoadingSession;
+    private bool _restoringTabs, _editorLoadFailed;
+    private string? _newNoteFocusPath;
+    private long _newNoteFocusVersion;
+
+    private Task<bool> SendEditorDocument(DocumentSessionService.Load document)
+    {
+        _editorLoadCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _editorLoadingSession = document.session;
+        _editorLoadFailed = false;
+        UpdateEditorChrome();
+        _ipcRouter.SendNotification("editor.load", document);
+        return _editorLoadCompletion.Task;
+    }
+
+    private void CompleteEditorLoad(string path, string session, bool success)
+    {
+        if (_documentsClosed || _editorLoadingSession != session) return;
+        _editorLoadCompletion?.TrySetResult(success);
+        _editorLoadingSession = null;
+        if (EditorTabs.SelectedItem is not TabViewItem { Tag: string selected } || !SameDocument(path, selected)) return;
+        _editorLoadFailed = !success;
+        UpdateEditorChrome();
+        if (_newNoteFocusPath is not { } focusPath || !SameDocument(path, focusPath)) return;
+        _newNoteFocusPath = null;
+        var version = _newNoteFocusVersion;
+        if (!success) return;
+        // 等当前加载和原生控件事件提交完再聚焦；不以固定延时猜测 Web 是否就绪。
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_documentsClosed || _closingDocuments || !InEditorView || version != _tabLoadVersion ||
+                EditorTabs.SelectedItem is not TabViewItem { Tag: string current } || !SameDocument(current, path)) return;
+            EditorHost.FocusEditor();
+            _ipcRouter.SendNotification("editor.focus", new { relPath = path });
+        });
+    }
+
+    private async void RetryEditorLoad_Click(object sender, RoutedEventArgs e) => await LoadSelectedDocumentAsync();
+
     // `fullPath` is an ABSOLUTE path (the tab token). Tabs are notebook-independent so an
     // open file keeps saving/loading after the active notebook changes; the absolute token
     // round-trips through editor.load → note.save and resolves regardless of current root.
-    private Task OpenNoteAsync(string fullPath)
+    private Task OpenNoteAsync(string fullPath, bool focusAfterLoad = false)
     {
+        if (focusAfterLoad) _newNoteFocusPath = fullPath;
         try
         {
             foreach (TabViewItem tab in EditorTabs.TabItems)
             {
-                if (tab.Tag is string path && path == fullPath)
+                if (tab.Tag is string path && string.Equals(path, fullPath, StringComparison.OrdinalIgnoreCase))
                 {
                     EditorTabs.SelectedItem = tab;
                     UpdateEditorChrome();
@@ -43,14 +89,16 @@ public sealed partial class MainWindow
 
             var tabItem = new TabViewItem
             {
-                Header = Path.GetFileName(fullPath),
+                Header = GetTabHeader(fullPath),
                 Tag = fullPath,
                 IsClosable = _settings.TabCloseButtonMode != 2,
-                IconSource = new SymbolIconSource { Symbol = Symbol.Document }
+                // TabView 的原生模板会复用 IconSource；单色位图避免再次共享不可复用的路径几何。
+                IconSource = new BitmapIconSource { UriSource = new Uri("ms-appx:///Assets/markdown-icon.png"), ShowAsMonochrome = true }
             };
             // 把关闭按钮（×）的 ToolTip「(Ctrl+F4)」改成「(Ctrl+W)」。用原生 TabViewItem + Loaded 钩子，
             // 而非子类化——子类化会丢默认模板导致标签头不渲染。详见 OnTabCloseButtonTooltip。
             tabItem.Loaded += OnTabItemLoaded;
+            tabItem.ContextFlyout = CreateTabContextMenu(tabItem, fullPath);
             EditorTabs.TabItems.Add(tabItem);
             EditorTabs.SelectedItem = tabItem;
             UpdateEditorChrome(); // 有笔记了，显示编辑区面板（直接调用，不依赖 TabItemsChanged 事件）
@@ -62,38 +110,105 @@ public sealed partial class MainWindow
         return Task.CompletedTask;
     }
 
+    private async Task OpenLocalMarkdownLinkAsync(string href)
+    {
+        if (EditorTabs.SelectedItem is not TabViewItem { Tag: string currentPath }) return;
+
+        try
+        {
+            var separator = href.IndexOfAny(['#', '?']);
+            var pathPart = separator >= 0 ? href[..separator] : href;
+            if (string.IsNullOrWhiteSpace(pathPart)) return;
+
+            // 绝对 URI 继续由 host.openExternal 的协议白名单处理；本入口只解析相对文件路径。
+            if (Uri.TryCreate(pathPart, UriKind.Absolute, out _)) return;
+            pathPart = Uri.UnescapeDataString(pathPart)
+                .Replace('/', Path.DirectorySeparatorChar);
+            if (Path.IsPathRooted(pathPart)
+                || !string.Equals(Path.GetExtension(pathPart), ".md", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            var currentDirectory = Path.GetDirectoryName(currentPath);
+            if (string.IsNullOrEmpty(currentDirectory)) return;
+            var fullPath = Path.GetFullPath(Path.Combine(currentDirectory, pathPart));
+            if (!File.Exists(fullPath))
+            {
+                Log.Warning("相对 Markdown 链接不存在: {Href} -> {FullPath}", href, fullPath);
+                return;
+            }
+
+            await OpenNoteAsync(fullPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or UriFormatException)
+        {
+            Log.Warning(ex, "无法解析相对 Markdown 链接: {Href}", href);
+        }
+    }
+
     private async void EditorTabs_SelectionChanged(object sender, SelectionChangedEventArgs args)
     {
+        if (_closingDocuments) { ++_tabLoadVersion; return; }
+        await LoadSelectedDocumentAsync();
+    }
+
+    private async Task LoadSelectedDocumentAsync()
+    {
+        var loadVersion = ++_tabLoadVersion;
+        if (_newNoteFocusPath is { } focusPath &&
+            EditorTabs.SelectedItem is TabViewItem { Tag: string focusTarget } && SameDocument(focusPath, focusTarget))
+            _newNoteFocusVersion = loadVersion;
+        else _newNoteFocusPath = null;
         if (EditorTabs.SelectedItem is TabViewItem selectedTab && selectedTab.Tag is string relPath)
         {
+            _pendingDocumentLoads++;
+            _editorReadingVersion = loadVersion;
+            _editorLoadFailed = false;
+            UpdateEditorChrome();
+            await _documentLoadGate.WaitAsync();
             try
             {
-                var body = await _fileService.ReadFileAsync(relPath);
-                _ipcRouter.SendNotification("editor.load", new { relPath, body });
+                if (_editorLoadCompletion is { Task.IsCompleted: false } pending) await pending.Task;
+                if (loadVersion != _tabLoadVersion || _documentsClosed) return;
+                if (!await CaptureActiveDocumentAsync(save: true))
+                    throw new IOException("未能保留上一文档的输入，已停止切换。请完成输入后重试。");
+                if (loadVersion != _tabLoadVersion) return;
+                var document = await DocumentSessions.OpenAsync(relPath);
+                // OpenAsync 已旋转会话，即使选择刚变化也须完成本次加载；下一请求随后采集正确的会话。
+                if (_documentsClosed) return;
+                if (!await SendEditorDocument(document)) throw new IOException("编辑器未能加载文档。");
+                if (loadVersion != _tabLoadVersion) return;
                 SetActiveFile(relPath);
+                _settings.RecordRecentFile(relPath);
                 PersistOpenTabs();
                 FlushPendingReveal(); // 维护页「定位」：load 之后补发挂起的 editor.reveal
             }
             catch (Exception ex)
             {
                 Log.Error(ex, "Failed to load tab content: {RelPath}", relPath);
+                if (loadVersion == _tabLoadVersion)
+                {
+                    _editorLoadingSession = null;
+                    _editorLoadFailed = true;
+                }
+            }
+            finally
+            {
+                _documentLoadGate.Release();
+                _pendingDocumentLoads--;
+                if (_editorReadingVersion == loadVersion)
+                {
+                    _editorReadingVersion = null;
+                    UpdateEditorChrome();
+                }
             }
         }
     }
 
-    private void EditorTabs_TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
+    private async void EditorTabs_TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
     {
-        sender.TabItems.Remove(args.Tab);
-        UpdateEditorChrome(); // 标签数变了，刷新编辑区/空状态显隐
-
-        if (sender.TabItems.Count == 0)
-        {
-            _ipcRouter.SendNotification("editor.load", new { relPath = "", body = "" });
-            ClearActiveFile();
-        }
-        // Removal already fires TabItemsChanged → PersistOpenTabs; persist here too for
-        // the empty case (TabItemsChanged on Clear vs Remove both covered).
-        PersistOpenTabs();
+        await CloseTabAsync(args.Tab);
     }
 
     // Reflect tab adds / removes / drag-reorders into the active notebook's saved
@@ -107,16 +222,34 @@ public sealed partial class MainWindow
             DispatcherQueue.TryEnqueue(ApplyTabCloseButton);
     }
 
-    // 没有打开笔记时，整体隐藏编辑区面板（EditorPanel：TabView+WebView+状态栏），露出居中淡色
-    // 提示和干净的 Mica 背景。**由每个增删标签的位置直接调用**（OpenNoteAsync / TabCloseRequested /
-    // OnCloseCurrentTab / CloseTabsUnder）+ 启动恢复末尾（RestoreActiveNotebook）。不要改回挂在
-    // TabItemsChanged 事件上——WinUI 的 TabView.TabItemsChanged 对直接操作 TabItems 集合触发不可靠，
-    // 曾导致「打开笔记没反应、一直显示空状态」。
+    // 空状态与加载状态分开；加载时保持 WebView 可测量，不能用 Collapsed 让正文在零尺寸中初始化。
+    // 增删标签、恢复会话、工作区变化及当前会话加载完成时主动更新，不依赖 TabItemsChanged。
     private void UpdateEditorChrome()
     {
         var hasNote = EditorTabs.TabItems.Count > 0;
-        EditorPanel.Visibility = hasNote ? Visibility.Visible : Visibility.Collapsed;
-        EditorEmptyState.Visibility = hasNote ? Visibility.Collapsed : Visibility.Visible;
+        var restoring = !hasNote && (_pendingRestoreFiles is { Count: > 0 } || _restoringTabs ||
+            _openingShellDocument || _shellRequests.Any(args => args.Any(p => p.EndsWith(".md", StringComparison.OrdinalIgnoreCase))));
+        if (!hasNote && !restoring)
+        {
+            _editorReadingVersion = null;
+            _editorLoadingSession = null;
+            _editorLoadFailed = false;
+        }
+        var loading = restoring || (hasNote && (_editorReadingVersion is not null || _editorLoadingSession is not null));
+        var showLoadState = loading || (hasNote && _editorLoadFailed);
+        EditorPanel.Visibility = hasNote || restoring ? Visibility.Visible : Visibility.Collapsed;
+        EditorEmptyState.Visibility = !hasNote && !restoring ? Visibility.Visible : Visibility.Collapsed;
+        EditorWorkspaceHint.Visibility = _fileService.CurrentFolder is not null ? Visibility.Visible : Visibility.Collapsed;
+        EditorLoadingState.Visibility = showLoadState ? Visibility.Visible : Visibility.Collapsed;
+        EditorDocumentLoadingRing.IsActive = loading;
+        EditorDocumentLoadingRing.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
+        EditorLoadingText.Text = loading ? "正在加载文档" : "文档加载失败，请重试或关闭此标签页";
+        EditorLoadRetryButton.Visibility = !loading && _editorLoadFailed ? Visibility.Visible : Visibility.Collapsed;
+        // 透明度只隐藏旧正文，不改变 WebView 的布局或共享编辑器会话。
+        EditorHost.Opacity = showLoadState ? 0 : 1;
+        EditorHost.IsHitTestVisible = !showLoadState;
+        EditorHost.IsEnabled = !showLoadState && !_documentOperation && !_closingDocuments && !_fileTransferRunning;
+        EditorFormattingToolbar.IsEnabled = hasNote && !showLoadState;
     }
 
     // Snapshot the open tabs (in order) + the active one into settings.
@@ -135,6 +268,8 @@ public sealed partial class MainWindow
     private async Task RestoreTabsAsync(List<string> files, string? activeFile)
     {
         _suppressTabPersist = true;
+        _restoringTabs = true;
+        UpdateEditorChrome();
         try
         {
             foreach (var f in files)
@@ -152,6 +287,8 @@ public sealed partial class MainWindow
         finally
         {
             _suppressTabPersist = false;
+            _restoringTabs = false;
+            UpdateEditorChrome();
         }
         PersistOpenTabs();
     }

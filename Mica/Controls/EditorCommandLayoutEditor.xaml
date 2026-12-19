@@ -1,0 +1,85 @@
+<UserControl
+    x:Class="Mica.Controls.EditorCommandLayoutEditor"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <!-- 与菜单相同的图标格，名称放在悬停提示里，不把预览变成长文字列表。 -->
+        <DataTemplate x:Key="CommandTile">
+            <Grid Width="46" Height="38" ToolTipService.ToolTip="{Binding Label}" AutomationProperties.Name="{Binding Label}">
+                <ContentPresenter Content="{Binding Icon}" Width="16" Height="16" UseLayoutRounding="True"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Grid>
+        </DataTemplate>
+        <!-- 备选池略紧凑，只显示尚未添加的命令。 -->
+        <DataTemplate x:Key="AvailableCommandTile">
+            <Grid Width="38" Height="34" ToolTipService.ToolTip="{Binding Label}" AutomationProperties.Name="{Binding Label}">
+                <ContentPresenter Content="{Binding Icon}" Width="16" Height="16" UseLayoutRounding="True"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Grid>
+        </DataTemplate>
+        <Style x:Key="CommandTileContainer" TargetType="GridViewItem">
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Margin" Value="1"/>
+            <Setter Property="MinWidth" Value="46"/>
+            <Setter Property="MinHeight" Value="38"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="VerticalContentAlignment" Value="Stretch"/>
+            <Setter Property="CornerRadius" Value="4"/>
+        </Style>
+        <Style x:Key="AvailableCommandTileContainer" TargetType="GridViewItem" BasedOn="{StaticResource CommandTileContainer}">
+            <Setter Property="MinWidth" Value="38"/>
+            <Setter Property="MinHeight" Value="34"/>
+        </Style>
+    </UserControl.Resources>
+    <StackPanel Spacing="10">
+        <TextBlock Text="把备选图标拖入预览即可添加；拖动排序，拖回备选池移除。所有布局操作均通过拖动完成。"
+                   TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <!-- 外框属于整个布局工作区；备选池不再单独画卡片，通过分隔线区分操作区域。 -->
+        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1" CornerRadius="8" Padding="12">
+            <Grid x:Name="LayoutGrid" ColumnSpacing="16" RowSpacing="16" AllowDrop="True" SizeChanged="LayoutGrid_SizeChanged">
+                <StackPanel x:Name="PreviewArea" Spacing="10">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <TextBlock Text="布局预览" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <Button Grid.Column="1" Content="恢复默认" Click="RestoreDefault_Click" Padding="10,4"/>
+                    </Grid>
+                    <Grid>
+                        <!-- 整张预览卡片接收添加；空 GridView 高度为零，提示文字也必须落在同一个目标内。 -->
+                        <Border Background="{ThemeResource CommandBarFlyoutBackground}" BorderBrush="{ThemeResource SurfaceStrokeColorDefaultBrush}"
+                                AllowDrop="True" DragOver="Active_DragOver" Drop="Active_Drop"
+                                BorderThickness="1" CornerRadius="8" Padding="6" HorizontalAlignment="Left" VerticalAlignment="Top" MaxWidth="656">
+                            <StackPanel>
+                                <GridView x:Name="ActiveCommands" ItemTemplate="{StaticResource CommandTile}" ItemContainerStyle="{StaticResource CommandTileContainer}"
+                                          Padding="0" SelectionMode="None" CanDragItems="True" CanReorderItems="True" AllowDrop="True"
+                                          DragItemsStarting="Active_DragItemsStarting" DragItemsCompleted="Commands_DragItemsCompleted"
+                                          ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled">
+                                    <GridView.ItemsPanel><ItemsPanelTemplate><ItemsWrapGrid Orientation="Horizontal"/></ItemsPanelTemplate></GridView.ItemsPanel>
+                                </GridView>
+                                <TextBlock x:Name="EmptyHint" Text="图标区为空，拖入备选图标添加" Margin="8" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                <StackPanel x:Name="FixedMenuPreview" Margin="4,8,4,4" Spacing="6">
+                                    <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+                                    <Grid ColumnDefinitions="*,Auto"><TextBlock Text="段落"/><FontIcon Glyph="&#xE76C;" Grid.Column="1" FontSize="12"/></Grid>
+                                    <Grid ColumnDefinitions="*,Auto"><TextBlock Text="插入"/><FontIcon Glyph="&#xE76C;" Grid.Column="1" FontSize="12"/></Grid>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </StackPanel>
+                <Border x:Name="SectionDivider" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+                <Border x:Name="AvailablePool" MinHeight="120" MinWidth="160" VerticalAlignment="Top" Background="Transparent"
+                        AllowDrop="True" DragOver="Remove_DragOver" Drop="Remove_Drop">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="备选图标" FontWeight="SemiBold" MinHeight="32" VerticalAlignment="Center"/>
+                        <TextBlock Text="拖入预览添加，拖回这里移除" TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <GridView x:Name="AvailableCommands" ItemTemplate="{StaticResource AvailableCommandTile}" ItemContainerStyle="{StaticResource AvailableCommandTileContainer}"
+                                  SelectionMode="None" CanDragItems="True"
+                                  DragItemsStarting="Available_DragItemsStarting" DragItemsCompleted="Commands_DragItemsCompleted" HorizontalAlignment="Stretch"
+                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled">
+                            <GridView.ItemsPanel><ItemsPanelTemplate><ItemsWrapGrid Orientation="Horizontal"/></ItemsPanelTemplate></GridView.ItemsPanel>
+                        </GridView>
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+    </StackPanel>
+</UserControl>

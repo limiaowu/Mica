@@ -21,40 +21,56 @@
                  VaultSwitcherFlyout_Opening): the same notebook-card visuals as the home
                  GridView, minus the interaction handlers. -->
             <DataTemplate x:Key="NotebookPreviewTemplate" x:DataType="models:Notebook">
-                <!-- 注意：这里必须用不透明底色（SolidBackgroundFillColorBase），不能用卡片画刷
-                     CardBackgroundFillColorDefault——后者是半透明的，悬浮在编辑器正文上时正文会透出来。
-                     想换预览卡片底色就改这里的 Background。 -->
-                <Grid Width="220" Height="208" CornerRadius="8"
-                      Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
+                <controls:NotebookCard Notebook="{Binding}"/>
+            </DataTemplate>
+
+            <!-- 草稿“保存到笔记本”的简化目录树节点：ItemTemplate 上下文是 TreeViewNode，
+                 文件夹名称从 Content.Name 读取。 -->
+            <DataTemplate x:Key="SaveFolderTreeTemplate">
+                <Grid x:Name="SaveFolderNodeContent" ColumnSpacing="7">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <IconSourceElement controls:FileIcons.Name="folder" Width="16" Height="16" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Column="1" Text="{Binding Content.Name}"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                </Grid>
+            </DataTemplate>
+            <!-- 最近菜单标题是原生非交互分隔项：细线和小字号与可执行条目明确区分。 -->
+            <Style x:Key="RecentMenuHeaderStyle" TargetType="MenuFlyoutSeparator">
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="MenuFlyoutSeparator">
+                            <Grid Margin="12,10,12,4" ColumnSpacing="10">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <TextBlock Text="{TemplateBinding Tag}" FontSize="12" FontWeight="Normal"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                <Border Grid.Column="1" Height="1" VerticalAlignment="Center"
+                                        Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- 星标卡片横向铺满侧栏，避免固定宽度的小卡片在窄侧栏留下半列空白。 -->
+            <DataTemplate x:Key="StarredShortcutTemplate" x:DataType="models:PathShortcut">
+                <Grid Padding="10,12" ColumnSpacing="10" CornerRadius="6" BorderThickness="1"
+                      Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                       BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                      BorderThickness="1">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="110"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <Border Grid.Row="0" CornerRadius="8,8,0,0"
-                            Background="{ThemeResource AccentFillColorDefaultBrush}"
-                            Visibility="{x:Bind PlaceholderVisibility, Mode=OneWay}">
-                        <TextBlock Text="{x:Bind Initial, Mode=OneWay}"
-                                   FontSize="40" FontWeight="SemiBold"
-                                   Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"
-                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                      RightTapped="PathShortcutItem_RightTapped" DoubleTapped="PathShortcutItem_DoubleTapped"
+                      ToolTipService.ToolTip="{x:Bind Path}" AutomationProperties.Name="{x:Bind DisplayName}">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="32"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Border Width="32" Height="32" CornerRadius="6" VerticalAlignment="Top"
+                            Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                        <IconSourceElement controls:FileIcons.Name="{x:Bind IconName}" Width="16" Height="16"/>
                     </Border>
-                    <Border Grid.Row="0" CornerRadius="8,8,0,0"
-                            Visibility="{x:Bind CoverVisibility, Mode=OneWay}">
-                        <Image Source="{x:Bind CoverImage, Mode=OneWay}" Stretch="UniformToFill"/>
-                    </Border>
-                    <StackPanel Grid.Row="1" Padding="12,8" Spacing="3">
-                        <TextBlock Text="{x:Bind Name, Mode=OneWay}"
-                                   FontWeight="SemiBold" FontSize="14"
-                                   TextTrimming="CharacterEllipsis"/>
-                        <TextBlock Text="{x:Bind ShortDescription, Mode=OneWay}"
-                                   FontSize="12" Height="32" TextWrapping="Wrap"
-                                   TextTrimming="CharacterEllipsis"
+                    <StackPanel Grid.Column="1" Spacing="4">
+                        <TextBlock Text="{x:Bind DisplayName}" FontWeight="SemiBold" TextWrapping="Wrap"
+                                   MaxLines="2" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Text="{x:Bind Location}" FontSize="11" TextTrimming="CharacterEllipsis"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                        <TextBlock Text="{x:Bind CountText, Mode=OneWay}"
-                                   FontSize="12"
-                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}"/>
                     </StackPanel>
                 </Grid>
             </DataTemplate>
@@ -117,7 +133,7 @@
 
                 <!-- 文件 -->
                 <MenuBarItem Title="文件">
-                    <MenuFlyoutItem Text="新建" Click="OnNewNoteClick">
+                    <MenuFlyoutItem Text="新建" Click="OnNewFileClick">
                         <MenuFlyoutItem.KeyboardAccelerators>
                             <KeyboardAccelerator Key="N" Modifiers="Control"/>
                         </MenuFlyoutItem.KeyboardAccelerators>
@@ -125,19 +141,29 @@
                     <MenuFlyoutItem Text="新建窗口" IsEnabled="False"
                                     KeyboardAcceleratorTextOverride="Ctrl+Shift+N"/>
                     <MenuFlyoutSeparator/>
-                    <MenuFlyoutItem Text="打开文件夹" Click="OnOpenVaultClick">
+                    <MenuFlyoutItem Text="打开文件" Click="OnOpenFileClick">
                         <MenuFlyoutItem.KeyboardAccelerators>
                             <KeyboardAccelerator Key="O" Modifiers="Control"/>
                         </MenuFlyoutItem.KeyboardAccelerators>
                     </MenuFlyoutItem>
+                    <MenuFlyoutItem Text="打开文件夹" Click="OnOpenVaultClick"
+                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+O"/>
+                    <MenuFlyoutSubItem x:Name="RecentMenu" Text="最近打开">
+                    </MenuFlyoutSubItem>
                     <MenuFlyoutSeparator/>
                     <MenuFlyoutItem Text="保存" Click="OnSave">
                         <MenuFlyoutItem.KeyboardAccelerators>
                             <KeyboardAccelerator Key="S" Modifiers="Control"/>
                         </MenuFlyoutItem.KeyboardAccelerators>
                     </MenuFlyoutItem>
-                    <MenuFlyoutItem Text="另存为" IsEnabled="False"
-                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+S"/>
+                    <MenuFlyoutItem Text="另存为" Click="OnSaveAs">
+                        <MenuFlyoutItem.KeyboardAccelerators>
+                            <KeyboardAccelerator Key="S" Modifiers="Control,Shift"/>
+                        </MenuFlyoutItem.KeyboardAccelerators>
+                    </MenuFlyoutItem>
+                    <MenuFlyoutSeparator/>
+                    <MenuFlyoutItem Text="导出" Click="OnExportClick"/>
+                    <MenuFlyoutItem Text="导入" Click="OnRestoreExportClick"/>
                     <MenuFlyoutSeparator/>
                     <MenuFlyoutItem Text="关闭标签页" Click="OnCloseCurrentTab">
                         <MenuFlyoutItem.KeyboardAccelerators>
@@ -168,13 +194,11 @@
                     <MenuFlyoutItem Text="粘贴" Click="OnEditorCommand" Tag="paste"
                                     KeyboardAcceleratorTextOverride="Ctrl+V"/>
                     <MenuFlyoutSeparator/>
+                    <MenuFlyoutItem Text="查找" Click="OnOpenFind" KeyboardAcceleratorTextOverride="Ctrl+F"/>
+                    <MenuFlyoutItem Text="替换" Click="OnOpenReplace" KeyboardAcceleratorTextOverride="Ctrl+H"/>
+                    <MenuFlyoutSeparator/>
                     <MenuFlyoutItem Text="全选" Click="OnEditorCommand" Tag="selectAll"
                                     KeyboardAcceleratorTextOverride="Ctrl+A"/>
-                    <MenuFlyoutSeparator/>
-                    <MenuFlyoutItem Text="查找" IsEnabled="False"
-                                    KeyboardAcceleratorTextOverride="Ctrl+F"/>
-                    <MenuFlyoutItem Text="替换" IsEnabled="False"
-                                    KeyboardAcceleratorTextOverride="Ctrl+H"/>
                 </MenuBarItem>
 
                 <!-- 段落 -->
@@ -215,7 +239,8 @@
                     <MenuFlyoutSeparator/>
                     <MenuFlyoutItem Text="折叠块" Click="OnEditorCommand" Tag="insertDetails"
                                     KeyboardAcceleratorTextOverride="Ctrl+Shift+D"/>
-                    <MenuFlyoutItem Text="分割线" Click="OnEditorCommand" Tag="hr"/>
+                    <MenuFlyoutItem Text="分割线" Click="OnEditorCommand" Tag="hr"
+                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+H"/>
                 </MenuBarItem>
 
                 <!-- 格式 -->
@@ -230,15 +255,17 @@
                                     KeyboardAcceleratorTextOverride="Ctrl+Shift+`"/>
                     <MenuFlyoutItem Text="行内公式" Click="OnEditorCommand" Tag="mathInline"
                                     KeyboardAcceleratorTextOverride="Ctrl+Shift+$"/>
+                    <MenuFlyoutItem Text="下标" Click="OnEditorCommand" Tag="htmlSub" KeyboardAcceleratorTextOverride="Ctrl+Shift+-"/>
+                    <MenuFlyoutItem Text="上标" Click="OnEditorCommand" Tag="htmlSup" KeyboardAcceleratorTextOverride="Ctrl+Shift++"/>
+                    <MenuFlyoutItem Text="文字颜色与高亮" Click="OnEditorCommand" Tag="colors"/>
+                    <MenuFlyoutItem Text="下划线" Click="OnEditorCommand" Tag="htmlUnderline" KeyboardAcceleratorTextOverride="Ctrl+U"/>
                     <MenuFlyoutSeparator/>
-                    <MenuFlyoutItem Text="超链接" IsEnabled="False"
+                    <MenuFlyoutItem Text="超链接" Click="OnEditorCommand" Tag="link"
                                     KeyboardAcceleratorTextOverride="Ctrl+K"/>
-                    <MenuFlyoutSubItem Text="图像">
-                        <MenuFlyoutItem Text="插入图片" Click="OnInsertImage"
-                                        KeyboardAcceleratorTextOverride="Ctrl+Shift+I"/>
-                        <MenuFlyoutItem Text="新建图册" Click="OnNewGallery"
-                                        KeyboardAcceleratorTextOverride="Ctrl+Shift+G"/>
-                    </MenuFlyoutSubItem>
+                    <MenuFlyoutItem Text="插入图片" Click="OnInsertImage"
+                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+I"/>
+                    <MenuFlyoutItem Text="新建图册" Click="OnNewGallery"
+                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+G"/>
                     <MenuFlyoutSeparator/>
                     <ToggleMenuFlyoutItem x:Name="FirstLineIndentMenu" Text="首行缩进"
                                           Click="OnToggleFirstLineIndent"/>
@@ -266,15 +293,20 @@
                          不触发）；焦点在别处（如文件树）时由代码后置注册的真实 accelerator 触发（见 WireZoomAccelerators）。
                          两者互补不重复。KeyboardAcceleratorTextOverride 仅负责显示文字（主键盘 +/-/0 无具名 VirtualKey）。 -->
                     <MenuFlyoutItem x:Name="ZoomInMenuItem" Text="放大" Click="OnZoomIn"
-                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+="/>
+                                    KeyboardAcceleratorTextOverride="Ctrl+Alt++"/>
                     <MenuFlyoutItem x:Name="ZoomOutMenuItem" Text="缩小" Click="OnZoomOut"
-                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+-"/>
+                                    KeyboardAcceleratorTextOverride="Ctrl+Alt+-"/>
                     <MenuFlyoutItem x:Name="ZoomResetMenuItem" Text="实际大小" Click="OnZoomReset"
-                                    KeyboardAcceleratorTextOverride="Ctrl+Shift+0"/>
+                                    KeyboardAcceleratorTextOverride="Ctrl+Alt+0"/>
                     <MenuFlyoutSeparator/>
                     <MenuFlyoutItem Text="全屏" Click="OnToggleFullscreen">
                         <MenuFlyoutItem.KeyboardAccelerators>
                             <KeyboardAccelerator Key="F11"/>
+                        </MenuFlyoutItem.KeyboardAccelerators>
+                    </MenuFlyoutItem>
+                    <MenuFlyoutItem Text="演示模式" Click="OnStartPresentation">
+                        <MenuFlyoutItem.KeyboardAccelerators>
+                            <KeyboardAccelerator Key="F5"/>
                         </MenuFlyoutItem.KeyboardAccelerators>
                     </MenuFlyoutItem>
                     <ToggleMenuFlyoutItem x:Name="AlwaysOnTopMenu"
@@ -284,6 +316,11 @@
 
                 <!-- 帮助 -->
                 <MenuBarItem Title="帮助">
+                    <MenuFlyoutItem Text="开发者工具" Click="OnOpenDevTools">
+                        <MenuFlyoutItem.KeyboardAccelerators>
+                            <KeyboardAccelerator Key="F12"/>
+                        </MenuFlyoutItem.KeyboardAccelerators>
+                    </MenuFlyoutItem>
                     <MenuFlyoutItem Text="关于 Mica" Click="OnAbout"/>
                 </MenuBarItem>
             </MenuBar>
@@ -294,8 +331,7 @@
                  caption buttons. Shows the active notebook's name + a chevron; the dropdown
                  lists every notebook for one-click switching. A permanent control — shown
                  whenever the editor view (FilesView) is active (see UpdateVaultNameVisibility). -->
-            <!-- 右侧 margin（52）≥ 日夜切换按钮宽度(40)+留白：切换器居中在 [左12, 右52] 区域内，
-                 无论笔记本名多长，其右边缘都至少离右侧 ThemeToggle 12px，不会再挨在一起。 -->
+            <!-- 右侧预留主题按钮；有更新时由 UpdateStatus 扩展到 92，为更新入口留空。 -->
             <DropDownButton x:Name="VaultSwitcher"
                             Grid.Column="1"
                             VerticalAlignment="Center"
@@ -322,6 +358,14 @@
                  buttons (min/max/close), grouping window-level controls together. -->
             <!-- ↑ 太靠下就调这里：把 Margin 的第二个数（顶部，现在是 2）改小/改负往上挪，改大往下挪。
                  系统标题按钮约 32px 高、顶端对齐，所以这里用 VerticalAlignment=Top 让它与之对齐。 -->
+            <!-- 有更新时保留轻量入口；关闭提示后仍可再次查看下载与安装状态。 -->
+            <Button x:Name="UpdateIndicator" Grid.Column="1" HorizontalAlignment="Right"
+                    Margin="0,0,44,0" Width="36" Height="32" Padding="0" VerticalAlignment="Top"
+                    Visibility="Collapsed" Background="Transparent" BorderThickness="0"
+                    Click="OnShowUpdateStatus" ToolTipService.ToolTip="Mica 更新"
+                    AutomationProperties.Name="查看 Mica 更新">
+                <FontIcon Glyph="&#xE896;" FontSize="14" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+            </Button>
             <ToggleButton x:Name="ThemeToggle"
                           Grid.Column="1"
                           HorizontalAlignment="Right"
@@ -368,7 +412,7 @@
             <NavigationView.AutoSuggestBox>
                 <AutoSuggestBox x:Name="SearchBox"
                                 QueryIcon="Find"
-                                PlaceholderText="搜索文件…"
+                                PlaceholderText="搜索文件"
                                 TextMemberPath="Name"
                                 DisplayMemberPath="Name"
                                 TextChanged="SearchBox_TextChanged"
@@ -388,8 +432,16 @@
             <NavigationView.MenuItems>
                 <NavigationViewItem x:Name="WorkspaceNavItem" Content="工作区" Tag="Workspace">
                     <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE8B7;"/>
+                        <PathIcon controls:FileIcons.Name="workspace" Width="16" Height="16" UseLayoutRounding="True"/>
                     </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="StarredNavItem" Content="星标" Tag="Starred">
+                    <NavigationViewItem.Icon>
+                        <PathIcon controls:FileIcons.Name="starNavigation" Width="16" Height="16" UseLayoutRounding="True"/>
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="RecentNavItem" Content="最近打开" Tag="Recent">
+                    <NavigationViewItem.Icon><SymbolIcon Symbol="Clock"/></NavigationViewItem.Icon>
                 </NavigationViewItem>
             </NavigationView.MenuItems>
 
@@ -436,18 +488,43 @@
                                  HorizontalAlignment="Center"
                                  SelectionChanged="SidebarSelector_SelectionChanged">
                         <SelectorBarItem x:Name="SelectorFiles" Tag="files" IsSelected="True"
-                                         ToolTipService.ToolTip="目录树">
+                                         Background="Transparent" ToolTipService.ToolTip="目录树">
                             <SelectorBarItem.Icon>
-                                <FontIcon Glyph="&#xE8B7;"/>
+                                <IconSourceElement controls:FileIcons.Name="fileList"/>
                             </SelectorBarItem.Icon>
                         </SelectorBarItem>
                         <SelectorBarItem x:Name="SelectorOutline" Tag="outline"
                                          ToolTipService.ToolTip="大纲">
                             <SelectorBarItem.Icon>
-                                <FontIcon Glyph="&#xE8FD;"/>
+                                <IconSourceElement controls:FileIcons.Name="outline"/>
                             </SelectorBarItem.Icon>
                         </SelectorBarItem>
                     </SelectorBar>
+                    <Grid x:Name="SidebarShortcutsHeader" Grid.Row="0" Margin="18,14,14,10" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock x:Name="SidebarSectionTitle" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="SidebarSectionCount" Grid.Column="1" FontSize="12" VerticalAlignment="Center"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </Grid>
+                    <Grid x:Name="ShortcutsToolbar" Grid.Row="1" Margin="12,0,12,8" Visibility="Collapsed">
+                        <TextBlock x:Name="StarredHint" Text="收藏常用位置" FontSize="12" Margin="6,0,0,0"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <Grid x:Name="RecentTools" ColumnSpacing="6" Visibility="Collapsed">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                            <ComboBox x:Name="RecentTypeFilter" SelectedIndex="0" HorizontalAlignment="Stretch" MinWidth="0"
+                                      AutomationProperties.Name="最近打开的类型">
+                                <ComboBoxItem Content="全部类型"/>
+                                <ComboBoxItem Content="笔记本"/>
+                                <ComboBoxItem Content="文件"/>
+                                <ComboBoxItem Content="文件夹"/>
+                            </ComboBox>
+                            <Button x:Name="ClearRecentButton" Grid.Column="1" Width="32" Height="32" Padding="0"
+                                    Background="Transparent" BorderThickness="0" Click="ClearRecent_Click"
+                                    ToolTipService.ToolTip="清空最近记录" AutomationProperties.Name="清空最近记录">
+                                <PathIcon controls:FileIcons.Name="clearRecent" Width="16" Height="16" UseLayoutRounding="True"/>
+                            </Button>
+                        </Grid>
+                    </Grid>
 
                     <!-- 原「路径区 + 笔记本名」头部已删（2026-06 美化）：笔记本名标题栏已显示，侧栏内由
                          树顶「根目录行」(RootDropRow) 兼任根入口；路径不再在侧栏重复占一行。 -->
@@ -476,15 +553,15 @@
                         <StackPanel x:Name="CreateGroup" Orientation="Horizontal" Spacing="2">
                             <Button Style="{StaticResource TreeToolBtn}" Click="OnToolbarNewNote"
                                     ToolTipService.ToolTip="新建笔记">
-                                <FontIcon Glyph="&#xE7C3;" FontSize="16"/>
+                                <PathIcon controls:FileIcons.Name="newNote" Width="16" Height="16"/>
                             </Button>
                             <Button Style="{StaticResource TreeToolBtn}" Click="OnToolbarNewFolder"
                                     ToolTipService.ToolTip="新建文件夹">
-                                <FontIcon Glyph="&#xE8F4;" FontSize="16"/>
+                                <IconSourceElement controls:FileIcons.Name="newFolder" Width="16" Height="16"/>
                             </Button>
                             <Button Style="{StaticResource TreeToolBtn}" Click="OnLocateActive"
                                     ToolTipService.ToolTip="定位当前文件">
-                                <FontIcon Glyph="&#xE71E;" FontSize="16"/>
+                                <PathIcon controls:FileIcons.Name="locate" Width="16" Height="16"/>
                             </Button>
                         </StackPanel>
 
@@ -508,11 +585,11 @@
                         <StackPanel x:Name="ViewGroup" Orientation="Horizontal" Spacing="2" Margin="8,0,0,0">
                             <Button Style="{StaticResource TreeToolBtn}" Click="OnExpandAll"
                                     ToolTipService.ToolTip="全部展开">
-                                <FontIcon Glyph="&#xE70D;" FontSize="14"/>
+                                <PathIcon controls:FileIcons.Name="expand" Width="16" Height="16"/>
                             </Button>
                             <Button Style="{StaticResource TreeToolBtn}" Click="OnCollapseAll"
                                     ToolTipService.ToolTip="全部收起">
-                                <FontIcon Glyph="&#xE70E;" FontSize="14"/>
+                                <PathIcon controls:FileIcons.Name="collapse" Width="16" Height="16"/>
                             </Button>
                             <!-- 多选开关：开启后单击=切换选中（不打开/不展开）、各行显示勾选框、左段换成编辑组 -->
                             <ToggleButton x:Name="MultiSelectToggle" Width="30" Height="28" Padding="0"
@@ -524,8 +601,32 @@
                         </StackPanel>
                     </StackPanel>
 
+                    <!-- 六个固定间距图标入口，搜索按需展开。 -->
+                    <StackPanel x:Name="OutlineToolbar" Grid.Row="1" Orientation="Horizontal"
+                                Visibility="Collapsed" Margin="6,6" Spacing="4">
+                        <ToggleButton x:Name="OutlineHierarchyToggle" Click="OutlineHierarchy_Click"
+                                      Width="30" MinWidth="0" Height="28" Padding="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="切换层叠 / 平铺大纲"
+                                      AutomationProperties.Name="层叠大纲">
+                            <FontIcon Glyph="&#xE8FD;" FontSize="16"/>
+                        </ToggleButton>
+                        <ToggleButton x:Name="OutlineLevelsToggle" Click="OutlineLevels_Click" Width="30" MinWidth="0" Height="28"
+                                      Padding="0" Background="Transparent" BorderThickness="0"
+                                      ToolTipService.ToolTip="显示标题等级" AutomationProperties.Name="显示标题等级">
+                            <PathIcon controls:FileIcons.Name="headingLevel" Width="16" Height="16"/>
+                        </ToggleButton>
+                        <Button x:Name="OutlineExpandAll" Click="OutlineExpandAll_Click" Width="30" MinWidth="0" Height="28" Padding="0" Background="Transparent" BorderThickness="0"
+                                ToolTipService.ToolTip="全部展开" AutomationProperties.Name="全部展开"><PathIcon controls:FileIcons.Name="expand" Width="16" Height="16"/></Button>
+                        <Button x:Name="OutlineCollapseAll" Click="OutlineCollapseAll_Click" Width="30" MinWidth="0" Height="28" Padding="0" Background="Transparent" BorderThickness="0"
+                                ToolTipService.ToolTip="全部收起" AutomationProperties.Name="全部收起"><PathIcon controls:FileIcons.Name="collapse" Width="16" Height="16"/></Button>
+                        <Button x:Name="OutlineSearchToggle" Click="OutlineSearchToggle_Click" Width="30" MinWidth="0" Height="28" Padding="0" Background="Transparent" BorderThickness="0"
+                                ToolTipService.ToolTip="搜索标题" AutomationProperties.Name="搜索标题"><FontIcon Glyph="&#xE721;" FontSize="16"/></Button>
+                        <Button x:Name="OutlineLocate" Click="OutlineLocate_Click" Width="30" MinWidth="0" Height="28" Padding="0" Background="Transparent" BorderThickness="0"
+                                ToolTipService.ToolTip="定位当前标题" AutomationProperties.Name="定位当前标题"><PathIcon controls:FileIcons.Name="locate" Width="16" Height="16"/></Button>
+
+                    </StackPanel>
+
                     <!-- 工具条与树之间的细横线（2026-06 美化）。想加深/去掉改 Background 或删除。 -->
-                    <Border Grid.Row="1" VerticalAlignment="Bottom" Height="1"
+                    <Border x:Name="SidebarDivider" Grid.Row="1" VerticalAlignment="Bottom" Height="1"
                             Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
 
                     <!-- 树/大纲 内容区：边框由外层 SidebarFrame 统一画（框住整个面板），这里只留内容。 -->
@@ -539,23 +640,136 @@
                              没空白可右键/拖到根目录」。右键=根目录菜单（复用 FileTree_RightTapped），拖放=丢到根
                              （复用 FileTreeRoot_DragOver/Drop）。名称由 UpdateSidebarHeader 命令式赋值。
                              收尾阶段可用它取代上方独立的路径/名称区。 -->
+                        <Grid x:Name="PathShortcutsPanel" Grid.RowSpan="2" Visibility="Collapsed">
+                            <TextBlock x:Name="PathShortcutsEmptyState" Margin="18,24" TextWrapping="Wrap"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            <!-- 收藏架使用官方 Expander；展开状态与列表容器保留，切换入口不重建。 -->
+                            <ScrollViewer x:Name="StarredPathsScroller" Visibility="Collapsed" Padding="8,4,8,12"
+                                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <ItemsControl x:Name="StarredPathsList" HorizontalContentAlignment="Stretch">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="models:PathShortcutGroup">
+                                            <Expander IsExpanded="True" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                                                      Margin="0,0,0,8" Padding="8,0,8,8" MinWidth="0"
+                                                      Visibility="{x:Bind Visibility, Mode=OneWay}">
+                                                <Expander.Header>
+                                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                                        <TextBlock Text="{x:Bind Title}"/>
+                                                        <TextBlock Text="{x:Bind Count, Mode=OneWay}" FontSize="12" VerticalAlignment="Center"
+                                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                    </StackPanel>
+                                                </Expander.Header>
+                                                <ListView ItemsSource="{x:Bind}" IsItemClickEnabled="True" SelectionMode="Single"
+                                                          ItemTemplate="{StaticResource StarredShortcutTemplate}"
+                                                          ItemClick="PathShortcutsList_ItemClick" PreviewKeyDown="PathShortcutsList_PreviewKeyDown"
+                                                          HorizontalContentAlignment="Stretch"
+                                                          ScrollViewer.VerticalScrollMode="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                                                          ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                                    <ListView.ItemContainerTransitions><TransitionCollection/></ListView.ItemContainerTransitions>
+                                                    <ListView.ItemContainerStyle>
+                                                        <Style TargetType="ListViewItem">
+                                                            <Setter Property="Padding" Value="0"/>
+                                                            <Setter Property="Margin" Value="0,4,0,0"/>
+                                                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                                        </Style>
+                                                    </ListView.ItemContainerStyle>
+                                                </ListView>
+                                            </Expander>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                            <!-- 最近打开侧重查找：紧凑列表和类型筛选，各类别内部保留 MRU 顺序。 -->
+                            <ListView x:Name="RecentPathsList" IsItemClickEnabled="True" SelectionMode="Single" Margin="4,0,4,8"
+                                      ItemClick="PathShortcutsList_ItemClick" PreviewKeyDown="PathShortcutsList_PreviewKeyDown"
+                                      HorizontalContentAlignment="Stretch" Visibility="Collapsed">
+                                <ListView.ItemContainerTransitions><TransitionCollection/></ListView.ItemContainerTransitions>
+                                <ListView.GroupStyle>
+                                    <GroupStyle HidesIfEmpty="True">
+                                        <GroupStyle.HeaderTemplate>
+                                            <DataTemplate x:DataType="models:PathShortcutGroup">
+                                                <Grid Margin="12,14,12,6" ColumnSpacing="8">
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                    <TextBlock Text="{x:Bind Title}" FontSize="12"
+                                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                    <TextBlock Grid.Column="1" Text="{x:Bind Count, Mode=OneWay}" FontSize="12"
+                                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                                </Grid>
+                                            </DataTemplate>
+                                        </GroupStyle.HeaderTemplate>
+                                    </GroupStyle>
+                                </ListView.GroupStyle>
+                                <ListView.ItemTemplate>
+                                    <DataTemplate x:DataType="models:PathShortcut">
+                                        <Grid Padding="4,9" ColumnSpacing="10"
+                                              RightTapped="PathShortcutItem_RightTapped" DoubleTapped="PathShortcutItem_DoubleTapped"
+                                              ToolTipService.ToolTip="{x:Bind Path}" AutomationProperties.Name="{x:Bind DisplayName}">
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                            <IconSourceElement controls:FileIcons.Name="{x:Bind IconName}" Width="16" Height="16" VerticalAlignment="Top" Margin="0,2,0,0"/>
+                                            <StackPanel Grid.Column="1" Spacing="3">
+                                                <TextBlock Text="{x:Bind DisplayName}" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text="{x:Bind Location}" TextTrimming="CharacterEllipsis" FontSize="11"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListView.ItemTemplate>
+                            </ListView>
+                        </Grid>
+
+                        <ScrollViewer x:Name="WorkspaceEmptyState" Grid.RowSpan="2" Visibility="Collapsed"
+                                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                            <StackPanel Margin="12,24,12,12" Spacing="12">
+                                <TextBlock Text="当前没有打开的文件夹或笔记本" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                <Button x:Name="OpenNotebookFromEmptyButton" HorizontalAlignment="Center" Width="144"
+                                        Click="OpenNotebookFromEmpty_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <PathIcon controls:FileIcons.Name="openNotebook" Width="16" Height="16"/>
+                                        <TextBlock Text="打开笔记本"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button HorizontalAlignment="Center" Width="144" Click="NewNotebookFromEmpty_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <PathIcon controls:FileIcons.Name="setNotebook" Width="16" Height="16"/>
+                                        <TextBlock Text="新建笔记本"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button HorizontalAlignment="Center" Width="144" Click="OnOpenVaultClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <IconSourceElement controls:FileIcons.Name="openFolder" Width="16" Height="16"/>
+                                        <TextBlock Text="打开文件夹"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                        </ScrollViewer>
+
                         <Grid x:Name="RootDropRow" Grid.Row="0" Height="30"
                               Background="Transparent" AllowDrop="True"
                               RightTapped="FileTree_RightTapped"
-                              Tapped="FileTree_Tapped"
+                              Tapped="RootRow_Tapped"
+                              PointerEntered="RootRow_PointerEntered" PointerExited="RootRow_PointerExited"
                               DragEnter="RootRow_DragOver"
                               DragOver="RootRow_DragOver"
                               DragLeave="RootRow_DragLeave"
                               Drop="RootRow_Drop">
+                            <!-- 根目录选择与拖放分别显示，选择不随拖放结束消失。 -->
+                            <Border x:Name="RootHover" CornerRadius="4" Visibility="Collapsed"
+                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"/>
+                            <Grid x:Name="RootSelection" Visibility="Collapsed">
+                                <Border CornerRadius="4" Background="{ThemeResource TextFillColorPrimaryBrush}" Opacity="0.025"/>
+                                <Border CornerRadius="4" BorderBrush="{ThemeResource TextFillColorPrimaryBrush}" BorderThickness="1" Opacity="0.35"/>
+                            </Grid>
                             <!-- 拖拽落点高亮（与树行同款描边） -->
-                            <Border x:Name="RootRowHighlight" CornerRadius="4"
-                                    BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
-                                    BorderThickness="1.5"
-                                    Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                    Opacity="0.16" Visibility="Collapsed"/>
+                            <Grid x:Name="RootRowHighlight" Visibility="Collapsed">
+                                <Border CornerRadius="4" Background="{ThemeResource TextFillColorPrimaryBrush}" Opacity="0.025"/>
+                                <Border CornerRadius="4" BorderBrush="{ThemeResource TextFillColorPrimaryBrush}" BorderThickness="1" Opacity="0.35"/>
+                            </Grid>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
                                         Padding="8,0,4,0" Spacing="6">
-                                <FontIcon Glyph="&#xE8B7;" FontSize="15"
+                                <IconSourceElement x:Name="RootRowFolderIcon" controls:FileIcons.Name="folder" Width="16" Height="16"
+                                          Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                <PathIcon x:Name="RootRowIcon" controls:FileIcons.Name="notebook" Width="16" Height="16" Visibility="Collapsed"
                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                                 <TextBlock x:Name="RootRowName" Text="工作区" FontSize="14"
                                            FontWeight="SemiBold" VerticalAlignment="Center"
@@ -608,20 +822,14 @@
                                         <Border CornerRadius="4"
                                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                                                 Visibility="{x:Bind HoverVisibility, Mode=OneWay}"/>
-                                        <!-- 选中高亮：干净的淡主题色底（不染字、不画框）——对标资源管理器多选。
-                                             之前还叠了「染字+染图标」，整行变蓝显得太重，已移除；选中只剩这层淡底。
-                                             想调深浅改 Opacity。 -->
+                                        <!-- 中性灰选择：底色 2.5%，描边 35%；悬浮层继续在下方叠加，不绑定强调色。 -->
                                         <Border CornerRadius="4"
-                                                Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                                Opacity="0.05"
+                                                Background="{ThemeResource TextFillColorPrimaryBrush}" Opacity="0.025"
                                                 Visibility="{x:Bind SelectionVisibility, Mode=OneWay}"/>
-                                        <!-- 拖拽落点高亮：描边方框，点亮表示「松手会丢到这一行（文件夹/或文件所在目录）」 -->
-                                        <Border CornerRadius="4"
-                                                BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
-                                                BorderThickness="1.5"
-                                                Background="{ThemeResource AccentFillColorDefaultBrush}"
-                                                Opacity="0.16"
-                                                Visibility="{x:Bind DropTargetVisibility, Mode=OneWay}"/>
+                                        <Border CornerRadius="4" BorderThickness="1"
+                                                BorderBrush="{ThemeResource TextFillColorPrimaryBrush}" Opacity="0.35"
+                                                Visibility="{x:Bind SelectionVisibility, Mode=OneWay}"/>
+                                        <!-- SelectionVisibility 同时覆盖拖放目标，避免选中与拖放叠加变深。 -->
                                         <!-- 打开的文件不再铺底色（旧的灰底太淡、看不清）——改用「左侧强调色竖条 + 文件名/图标染强调色」
                                              标识当前打开文件（对标 VS Code），清晰且不与「选中淡蓝底」打架。 -->
                                         <!-- 当前文件竖条：贴行最左、圆角胶囊（对标 WinUI 原生），永远指向打开文件 -->
@@ -630,7 +838,7 @@
                                                 Background="{ThemeResource AccentFillColorDefaultBrush}"
                                                 Visibility="{x:Bind ActiveVisibility, Mode=OneWay}"/>
                                         <!-- 内容：缩进(随 Depth) + [勾选框 | 箭头列 | 图标 | 名称] -->
-                                        <Grid Margin="{x:Bind ContentMargin, Mode=OneWay}" Padding="8,0,4,0">
+                                        <Grid Margin="{x:Bind ContentMargin, Mode=OneWay}" Padding="8,0,4,0" Opacity="{x:Bind CutOpacity, Mode=OneWay}">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="16"/>
@@ -666,11 +874,17 @@
                                             <!-- 图标：底层常规色 + 叠一层强调色副本（**打开的文件**才可见）。
                                                  两层都用 {ThemeResource}，跟随元素主题；打开＝强调色盖住常规色。 -->
                                             <Grid Grid.Column="2" Margin="2,0,8,0">
-                                                <FontIcon Glyph="{x:Bind IconGlyph}" FontSize="15"
-                                                          Foreground="{ThemeResource TextFillColorPrimaryBrush}"/>
-                                                <FontIcon Glyph="{x:Bind IconGlyph}" FontSize="15"
-                                                          Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
-                                                          Visibility="{x:Bind ActiveVisibility, Mode=OneWay}"/>
+                                                <!-- 文件夹、笔记本与文件均使用独立矢量，不依赖系统图标字体。 -->
+                                                <IconSourceElement controls:FileIcons.Name="folder" Width="16" Height="16"
+                                                          Visibility="{x:Bind FolderIconVisibility, Mode=OneWay}"/>
+                                                <Grid Visibility="{x:Bind CustomIconVisibility, Mode=OneWay}">
+                                                    <PathIcon controls:FileIcons.Name="{x:Bind IconName, Mode=OneWay}" Width="16" Height="16"
+                                                              Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                              Visibility="{x:Bind InactiveVisibility, Mode=OneWay}"/>
+                                                    <PathIcon controls:FileIcons.Name="{x:Bind IconName, Mode=OneWay}" Width="16" Height="16"
+                                                              Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                                              Visibility="{x:Bind ActiveVisibility, Mode=OneWay}"/>
+                                                </Grid>
                                             </Grid>
                                             <!-- 名称：同款叠层。**打开的文件**＝强调色文字（不加粗、不变大）；选中不染字（靠淡蓝底）。 -->
                                             <Grid Grid.Column="3">
@@ -694,22 +908,59 @@
                           </ItemsRepeater>
                         </ScrollViewer>
 
-                        <!-- Outline of the currently open file's headings. -->
-                        <ListView x:Name="OutlineList" Grid.Row="1"
-                                  Visibility="Collapsed"
-                                  SelectionMode="Single"
-                                  IsItemClickEnabled="True"
-                                  ItemClick="OutlineList_ItemClick"
-                                  RightTapped="OutlineList_RightTapped">
+                        <AutoSuggestBox x:Name="OutlineSearch" Grid.Row="0" Visibility="Collapsed"
+                                        Margin="4,8,4,6" PlaceholderText="搜索标题" QueryIcon="Find"
+                                        AutomationProperties.Name="搜索大纲标题"
+                                        TextChanged="OutlineSearch_TextChanged" QuerySubmitted="OutlineSearch_QuerySubmitted"/>
+                        <ListView x:Name="OutlineList" Grid.Row="1" Visibility="Collapsed"
+                                  SelectionMode="None" IsItemClickEnabled="True"
+                                  ItemClick="OutlineList_ItemClick" RightTapped="OutlineList_RightTapped">
+                            <ListView.ItemContainerTransitions><TransitionCollection/></ListView.ItemContainerTransitions>
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <Setter Property="MinHeight" Value="34"/>
+                                    <Setter Property="Padding" Value="2"/>
+                                    <Setter Property="Margin" Value="0,1"/>
+                                    <Setter Property="CornerRadius" Value="5"/>
+                                    <Setter Property="ContentTransitions"><Setter.Value><TransitionCollection/></Setter.Value></Setter>
+                                </Style>
+                            </ListView.ItemContainerStyle>
                             <ListView.ItemTemplate>
                                 <DataTemplate x:DataType="models:OutlineItem">
-                                    <TextBlock Text="{x:Bind Text}"
-                                               FontSize="{x:Bind FontSize}"
-                                               FontWeight="{x:Bind FontWeight}"
-                                               Margin="{x:Bind Indent}"
-                                               TextWrapping="NoWrap"
-                                               TextTrimming="CharacterEllipsis"
-                                               ToolTipService.ToolTip="{x:Bind Text}"/>
+                                    <Grid ToolTipService.ToolTip="{x:Bind DisplayText}">
+                                        <!-- 定位反馈独立于普通选中态，仅定位时短暂显示。 -->
+                                        <Border CornerRadius="4" Background="{ThemeResource AccentFillColorDefaultBrush}" Opacity="0.18"
+                                                Visibility="{x:Bind LocateVisibility, Mode=OneWay}"/>
+                                        <!-- 普通灰色选中底纹，保留强调色竖条。 -->
+                                        <Border CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}" Visibility="{x:Bind ActiveVisibility, Mode=OneWay}"/>
+                                        <Border Width="3" Height="18" CornerRadius="1.5" HorizontalAlignment="Left"
+                                                Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                                Visibility="{x:Bind ActiveVisibility, Mode=OneWay}"/>
+                                        <Grid Margin="{x:Bind Indent, Mode=OneWay}" Padding="5,0,2,0" ColumnSpacing="6">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Button Width="24" Height="26" Padding="0" BorderThickness="0" Background="Transparent"
+                                                    Tag="{x:Bind}" Click="OutlineExpander_Click"
+                                                    IsEnabled="{x:Bind HasChildren, Mode=OneWay}"
+                                                    Opacity="{x:Bind ExpanderOpacity, Mode=OneWay}"
+                                                    Visibility="{x:Bind ExpanderVisibility, Mode=OneWay}"
+                                                    AutomationProperties.Name="{x:Bind ExpandLabel, Mode=OneWay}">
+                                                <FontIcon Glyph="{x:Bind Chevron, Mode=OneWay}" FontSize="10"/>
+                                            </Button>
+                                            <Border Grid.Column="1" CornerRadius="3" Width="22" Height="22" VerticalAlignment="Center"
+                                                    Visibility="{x:Bind LevelVisibility, Mode=OneWay}"
+                                                    Background="{ThemeResource OutlineLevelBackground}" BorderBrush="{ThemeResource OutlineLevelBorder}" BorderThickness="1">
+                                                <TextBlock Text="{x:Bind LevelLabel}" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="10" FontWeight="SemiBold"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                            </Border>
+                                            <TextBlock Grid.Column="2" Text="{x:Bind DisplayText}" FontSize="13"
+                                                       VerticalAlignment="Center" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
+                                        </Grid>
+                                    </Grid>
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
@@ -748,7 +999,107 @@
                              CanDragTabs="True"
                              CanReorderTabs="True"/>
 
-                    <controls:EditorHostView x:Name="EditorHost" Grid.Row="1"/>
+                    <controls:EditorHostView x:Name="EditorHost" Grid.Row="1" SizeChanged="OnSearchHostSizeChanged"/>
+                    <!-- 加载时保留 WebView 的实际尺寸，等待当前会话的完成消息再显示正文。 -->
+                    <StackPanel x:Name="EditorLoadingState" Grid.Row="1" Visibility="Collapsed" Spacing="12"
+                                HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <ProgressRing x:Name="EditorDocumentLoadingRing" Width="28" Height="28" IsActive="False"/>
+                        <TextBlock x:Name="EditorLoadingText" Text="正在加载文档" HorizontalAlignment="Center"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <Button x:Name="EditorLoadRetryButton" Content="重试" Visibility="Collapsed"
+                                HorizontalAlignment="Center" Click="RetryEditorLoad_Click"/>
+                    </StackPanel>
+                    <!-- 悬浮工具条不占正文布局；保留原生按钮高度，避免压缩模板造成悬停背景裁切。 -->
+                    <Border x:Name="EditorFormattingCard" Grid.Row="1" Visibility="Collapsed"
+                            HorizontalAlignment="Center" VerticalAlignment="Top" Margin="12,12,12,0"
+                            Padding="4" CornerRadius="8" BorderThickness="1" Translation="0,0,16"
+                            Background="{ThemeResource EditorToolbarBackground}"
+                            BorderBrush="{ThemeResource SurfaceStrokeColorDefaultBrush}">
+                        <Border.Shadow><ThemeShadow/></Border.Shadow>
+                        <CommandBar x:Name="EditorFormattingToolbar" Background="Transparent"
+                                    DefaultLabelPosition="Collapsed" ClosedDisplayMode="Compact"
+                                    OverflowButtonVisibility="Auto" IsDynamicOverflowEnabled="True">
+                            <CommandBar.Resources>
+                                <ResourceDictionary>
+                                    <ResourceDictionary.ThemeDictionaries>
+                                        <ResourceDictionary x:Key="Default">
+                                            <StaticResource x:Key="CommandBarOverflowPresenterBackground" ResourceKey="EditorToolbarBackground"/>
+                                        </ResourceDictionary>
+                                        <ResourceDictionary x:Key="Light">
+                                            <StaticResource x:Key="CommandBarOverflowPresenterBackground" ResourceKey="EditorToolbarBackground"/>
+                                        </ResourceDictionary>
+                                        <ResourceDictionary x:Key="HighContrast">
+                                            <StaticResource x:Key="CommandBarOverflowPresenterBackground" ResourceKey="EditorToolbarBackground"/>
+                                        </ResourceDictionary>
+                                    </ResourceDictionary.ThemeDictionaries>
+                                </ResourceDictionary>
+                            </CommandBar.Resources>
+                        </CommandBar>
+                    </Border>
+                    <!-- 悬浮在编辑器上方，不占布局行，不改变正文视口高度。 -->
+                    <InfoBar x:Name="ExternalChangeInfoBar" Grid.Row="1" IsOpen="False" IsClosable="False"
+                             Severity="Warning" Title="外部文件改动" Margin="12,8,12,0" MaxWidth="760"
+                             HorizontalAlignment="Right" VerticalAlignment="Top">
+
+                        <InfoBar.ActionButton><Button Content="处理" Click="OnResolveExternalChange"/></InfoBar.ActionButton>
+                    </InfoBar>
+                    <!-- 记事本式两行面板：顶部居中，图标按钮为 36×32，替换输入占其余空间。 -->
+                    <Border x:Name="SearchPanel" Grid.Row="1" Visibility="Collapsed"
+                            HorizontalAlignment="Center" VerticalAlignment="Top" MaxWidth="680" Margin="12,8,12,0"
+                            Padding="8" CornerRadius="8" BorderThickness="1" Translation="0,0,16"
+                            Background="{ThemeResource EditorSearchPanelBackground}"
+                            BorderBrush="{ThemeResource SurfaceStrokeColorDefaultBrush}">
+                        <Border.Shadow><ThemeShadow/></Border.Shadow>
+                        <Grid ColumnDefinitions="36,*" RowDefinitions="Auto,Auto" ColumnSpacing="6" RowSpacing="6">
+                            <ToggleButton x:Name="SearchReplaceToggle" Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0"
+                                          Click="OnToggleReplace" ToolTipService.ToolTip="展开或收起替换" AutomationProperties.Name="展开或收起替换">
+                                <FontIcon x:Name="SearchReplaceChevron" Glyph="&#xE76C;" FontSize="16"/>
+                            </ToggleButton>
+                            <Grid Grid.Column="1" ColumnDefinitions="*,36,36,36,36" ColumnSpacing="4">
+                                <Grid>
+                                    <TextBox x:Name="SearchTextBox" Height="32" MinWidth="80" Padding="10,4,82,4" PlaceholderText="查找"
+                                             AutomationProperties.Name="查找内容" TextChanged="OnSearchChanged" KeyDown="OnSearchKeyDown"/>
+                                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0" IsHitTestVisible="False">
+                                        <TextBlock x:Name="SearchStatus" Text="0 / 0" FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                        <FontIcon Glyph="&#xE721;" FontSize="14" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    </StackPanel>
+                                </Grid>
+                                <Button Grid.Column="1" Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Tag="next" Click="OnSearchAction" ToolTipService.ToolTip="下一个（F3）" AutomationProperties.Name="下一个">
+                                    <FontIcon Glyph="&#xE74B;" FontSize="16"/>
+                                </Button>
+                                <Button Grid.Column="2" Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Tag="previous" Click="OnSearchAction" ToolTipService.ToolTip="上一个（Shift+F3）" AutomationProperties.Name="上一个">
+                                    <FontIcon Glyph="&#xE74A;" FontSize="16"/>
+                                </Button>
+                                <ToggleButton x:Name="SearchCase" Grid.Column="3" Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Click="OnSearchCaseChanged" ToolTipService.ToolTip="区分大小写" AutomationProperties.Name="区分大小写">
+                                    <!-- 路径 Aa：较宽画布留出字间距，小写 a 使用圆润闭合曲线。 -->
+                                    <Grid Width="18" Height="16">
+                                        <Path Stroke="{ThemeResource TextFillColorPrimaryBrush}" StrokeThickness="1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                              Data="M1,13 L3.8,3 Q4.1,2 4.4,3 L7.2,13 M2.1,9.5 H6.1 M15.5,9.5 C15.5,6 10,6 10,9.5 C10,13.5 15.5,13.5 15.5,9.5 M15.5,6.8 V12 Q15.5,13 16.5,13"/>
+                                    </Grid>
+                                </ToggleButton>
+                                <Button Grid.Column="4" Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Click="OnCloseSearch" ToolTipService.ToolTip="关闭（Esc）" AutomationProperties.Name="关闭查找">
+                                    <FontIcon Glyph="&#xE711;" FontSize="16"/>
+                                </Button>
+                            </Grid>
+                            <Grid x:Name="ReplacePanel" Grid.Row="1" Grid.Column="1" ColumnDefinitions="*,36,36" ColumnSpacing="4" Visibility="Collapsed">
+                                <TextBox x:Name="ReplaceTextBox" Height="32" MinWidth="80" PlaceholderText="替换为" AutomationProperties.Name="替换内容" KeyDown="OnSearchKeyDown"/>
+                                <Button Grid.Column="1" Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Tag="replace" Click="OnSearchAction" ToolTipService.ToolTip="替换当前匹配" AutomationProperties.Name="替换当前匹配">
+                                    <!-- 单个目标框表示替换当前项；原生 16 DIP 坐标，避免大画布缩小造成细节拥挤。 -->
+                                    <Grid Width="16" Height="16">
+                                        <Path Stroke="{ThemeResource TextFillColorPrimaryBrush}" StrokeThickness="1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                              Data="M3.5,1.5 V8 M1,5.5 L3.5,8 L6,5.5 M8,3 H14.5 M3,10 H13 Q14.5,10 14.5,11.5 V13 Q14.5,14.5 13,14.5 H3 Q1.5,14.5 1.5,13 V11.5 Q1.5,10 3,10 Z"/>
+                                    </Grid>
+                                </Button>
+                                <Button Grid.Column="2" Width="36" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Tag="replaceAll" Click="OnSearchAction" ToolTipService.ToolTip="全部替换" AutomationProperties.Name="全部替换">
+                                    <!-- 多个来源线和两个目标框表示全部替换；与替换图标共用尺寸、箭头和线宽。 -->
+                                    <Grid Width="16" Height="16">
+                                        <Path Stroke="{ThemeResource TextFillColorPrimaryBrush}" StrokeThickness="1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                              Data="M3.5,1.5 V8 M1,5.5 L3.5,8 L6,5.5 M8,1.5 H14.5 M8,4.5 H14.5 M2.5,10 H5.5 Q6.5,10 6.5,11 V13.5 Q6.5,14.5 5.5,14.5 H2.5 Q1.5,14.5 1.5,13.5 V11 Q1.5,10 2.5,10 Z M10.5,10 H13.5 Q14.5,10 14.5,11 V13.5 Q14.5,14.5 13.5,14.5 H10.5 Q9.5,14.5 9.5,13.5 V11 Q9.5,10 10.5,10 Z"/>
+                                    </Grid>
+                                </Button>
+                            </Grid>
+                        </Grid>
+                    </Border>
 
                     <!-- Status bar: source-mode toggle (left) + word count (right).
                          Only editor-scoped controls live here; theme is in the title bar.
@@ -769,6 +1120,7 @@
 
                             <ToggleButton x:Name="SourceModeToggle"
                                           Grid.Column="0"
+                                          AllowFocusOnInteraction="False"
                                           Height="22"
                                           Padding="6,0"
                                           VerticalAlignment="Center"
@@ -787,11 +1139,21 @@
                                         Spacing="14"
                                         HorizontalAlignment="Right"
                                         VerticalAlignment="Center">
-                                <TextBlock x:Name="StatusWordCount"
-                                           VerticalAlignment="Center"
-                                           FontSize="12"
-                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                           Text=""/>
+                                <Button Height="22" Padding="8,0" Background="Transparent" BorderThickness="0"
+                                        AllowFocusOnInteraction="False" ToolTipService.ToolTip="详细统计">
+                                    <TextBlock x:Name="StatusWordCount" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    <Button.Flyout>
+                                        <Flyout Placement="Top">
+                                            <StackPanel Width="280" Spacing="10">
+                                                <TextBlock Text="文档统计" FontWeight="SemiBold"/>
+                                                <TextBlock x:Name="StatsDetails" TextWrapping="Wrap"/>
+                                                <TextBlock x:Name="StatsSelectionDetails" TextWrapping="Wrap" Visibility="Collapsed"/>
+                                                <TextBlock FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                           TextWrapping="Wrap" Text="按可读内容统计；分词词数会合并中文词语。字符按 Unicode 字素计算，含空白不含换行。格式标记和图片地址不计入。"/>
+                                            </StackPanel>
+                                        </Flyout>
+                                    </Button.Flyout>
+                                </Button>
                                 <!-- 缩放百分比：点击弹出预设/重置，可直接设定缩放 -->
                                 <Button x:Name="ZoomButton"
                                         Height="22"
@@ -801,16 +1163,9 @@
                                         BorderThickness="0"
                                         FontSize="12"
                                         Content="100%"
-                                        ToolTipService.ToolTip="缩放（Ctrl+滚轮 / Ctrl+Shift+加减 / Ctrl+Shift+0 重置；或点此选预设）">
+                                        ToolTipService.ToolTip="缩放（Ctrl+滚轮 / Ctrl+Alt+加减 / Ctrl+Alt+0 重置；或点此选预设）">
                                     <Button.Flyout>
-                                        <MenuFlyout Placement="Top">
-                                            <MenuFlyoutItem Text="50%" Tag="0.5" Click="OnZoomPreset"/>
-                                            <MenuFlyoutItem Text="75%" Tag="0.75" Click="OnZoomPreset"/>
-                                            <MenuFlyoutItem Text="100%" Tag="1.0" Click="OnZoomPreset"/>
-                                            <MenuFlyoutItem Text="125%" Tag="1.25" Click="OnZoomPreset"/>
-                                            <MenuFlyoutItem Text="150%" Tag="1.5" Click="OnZoomPreset"/>
-                                            <MenuFlyoutItem Text="200%" Tag="2.0" Click="OnZoomPreset"/>
-                                        </MenuFlyout>
+                                        <controls:ZoomPresetPicker x:Name="EditorZoomPresets" Placement="Top" Opening="OnZoomPresetOpening" ZoomSelected="OnZoomPreset"/>
                                     </Button.Flyout>
                                 </Button>
                             </StackPanel>
@@ -819,13 +1174,27 @@
                 </Grid>
 
                 <!-- 无打开笔记时的居中淡色提示（EditorPanel 隐藏时才显示，见 UpdateEditorChrome）。 -->
-                <TextBlock x:Name="EditorEmptyState"
-                           Visibility="Collapsed"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center"
-                           FontSize="14"
-                           Foreground="{ThemeResource TextFillColorTertiaryBrush}"
-                           Text="当前没有打开的笔记，请在左侧工作区选择一篇笔记"/>
+                <StackPanel x:Name="EditorEmptyState" Visibility="Collapsed" Spacing="16"
+                            HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <TextBlock x:Name="EditorEmptyTitle" Text="当前没有打开的文档" HorizontalAlignment="Center"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <TextBlock x:Name="EditorWorkspaceHint" Text="也可以从左侧工作区选择文件打开" Visibility="Collapsed"
+                               HorizontalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Button Click="OnNewFileClick">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <PathIcon controls:FileIcons.Name="newNote" Width="16" Height="16"/>
+                                <TextBlock Text="新建文档"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Click="OnOpenFileClick">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <PathIcon controls:FileIcons.Name="markdown" Width="16" Height="16"/>
+                                <TextBlock Text="打开现有文档"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </StackPanel>
               </Grid>
                 </Grid>
                 <!-- /EditorSurface -->
@@ -846,5 +1215,65 @@
                 <views:MaintenancePage x:Name="MaintenanceView" Visibility="Collapsed"/>
             </Grid>
         </NavigationView>
+
+        <!-- 主动保存后的轻量状态提示：覆盖在主内容顶部，不挤压编辑区；由 DispatcherQueueTimer 自动收起。 -->
+        <InfoBar x:Name="UpdateAvailableBar" Grid.Row="1" IsOpen="False" IsClosable="True"
+                 VerticalAlignment="Bottom" HorizontalAlignment="Right" Width="350" MinWidth="0" MaxWidth="350" Margin="16,16,16,40"
+                 Background="{ThemeResource UpdateNotificationBackground}"
+                 Severity="Informational" Canvas.ZIndex="90">
+            <InfoBar.Content>
+                <!-- 各更新阶段复用固定结构，说明完整换行、按钮始终单行，底部保留呼吸空间。 -->
+                <StackPanel Spacing="12" Width="248" Margin="0,4,0,16">
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Mica 更新" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <Button Grid.Column="1" Click="OnUpdateSettings" Padding="8"
+                                ToolTipService.ToolTip="更新设置" AutomationProperties.Name="更新设置">
+                            <FontIcon Glyph="&#xE713;" FontSize="16"/>
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="MainUpdateMessage" TextWrapping="Wrap" TextTrimming="None"/>
+                    <ProgressBar x:Name="MainUpdateProgress" Visibility="Collapsed" Maximum="100"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="MainDownloadUpdate" Content="下载更新" MinWidth="128" Visibility="Collapsed" Click="OnMainDownloadUpdate"/>
+                        <Button x:Name="MainInstallUpdate" Content="退出并更新" MinWidth="128" Visibility="Collapsed" Click="OnMainInstallUpdate"/>
+                        <Button x:Name="MainCancelUpdate" Content="取消下载" MinWidth="128" Visibility="Collapsed" Click="OnMainCancelUpdate"/>
+                        <HyperlinkButton Content="更新说明" FontSize="12" Padding="8,0"
+                                         NavigateUri="https://github.com/limiaowu/Mica/releases"/>
+                    </StackPanel>
+                </StackPanel>
+            </InfoBar.Content>
+        </InfoBar>
+        <InfoBar x:Name="SaveInfoBar"
+                 Grid.Row="1"
+                 Canvas.ZIndex="100"
+                 IsOpen="False"
+                 IsClosable="True"
+                 Severity="Success"
+                 Title="保存成功"
+                 HorizontalAlignment="Center"
+                 VerticalAlignment="Top"
+                 MaxWidth="760"
+                 Margin="16,12,16,0">
+            <!-- 仅覆盖信息态背景；其他状态沿用 WinUI 的成功/警告/错误配色。 -->
+            <InfoBar.Resources>
+                <ResourceDictionary>
+                    <ResourceDictionary.ThemeDictionaries>
+                        <ResourceDictionary x:Key="Light">
+                            <SolidColorBrush x:Key="InfoBarInformationalSeverityBackgroundBrush" Color="#EDF5FC"/>
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="Default">
+                            <SolidColorBrush x:Key="InfoBarInformationalSeverityBackgroundBrush" Color="#243443"/>
+                        </ResourceDictionary>
+                        <ResourceDictionary x:Key="HighContrast">
+                            <SolidColorBrush x:Key="InfoBarInformationalSeverityBackgroundBrush" Color="{ThemeResource SystemColorWindowColor}"/>
+                        </ResourceDictionary>
+                    </ResourceDictionary.ThemeDictionaries>
+                </ResourceDictionary>
+            </InfoBar.Resources>
+        </InfoBar>
     </Grid>
 </Window>

@@ -17,10 +17,15 @@ public sealed class Notebook : INotifyPropertyChanged
     public required string Name
     {
         get => _name;
-        set { if (_name != value) { _name = value; OnChanged(nameof(Name)); } }
+        set { if (_name != value) { _name = value; OnChanged(nameof(Name)); OnChanged(nameof(Initial)); } }
     }
 
-    public required string Path { get; set; }
+    private string _path = "";
+    public required string Path
+    {
+        get => _path;
+        set { if (_path != value) { _path = value; OnChanged(nameof(Path)); } }
+    }
 
     // Free-form description shown (truncated) on the card and in full on the
     // detail page. Persisted.
@@ -40,8 +45,7 @@ public sealed class Notebook : INotifyPropertyChanged
         }
     }
 
-    // Optional absolute path to a cover image. When empty the card/detail page
-    // falls back to the initial-letter placeholder. Persisted.
+    // 显示图路径；旧版本可继续保存外部原图，重新调整时才迁入受管封面目录。
     private string? _coverImagePath;
     public string? CoverImagePath
     {
@@ -60,9 +64,50 @@ public sealed class Notebook : INotifyPropertyChanged
         }
     }
 
+    public string? CoverSourcePath { get; set; }
+    public NotebookCoverCrop? CoverCrop { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
-    public DateTimeOffset LastOpened { get; set; }
+    private DateTimeOffset _lastOpened;
+    public DateTimeOffset LastOpened
+    {
+        get => _lastOpened;
+        set
+        {
+            if (_lastOpened == value) return;
+            _lastOpened = value;
+            OnChanged(nameof(LastOpened)); OnChanged(nameof(LastOpenedText)); OnChanged(nameof(StateText));
+        }
+    }
+
+    [JsonIgnore] public bool IsStarred { get; private set; }
+    [JsonIgnore] public bool IsCurrentWorkspace { get; private set; }
+    [JsonIgnore] public bool? PathAvailable { get; private set; }
+    [JsonIgnore] public bool StatisticsReady { get; private set; }
+    [JsonIgnore] public bool StatisticsPartial { get; private set; }
+    [JsonIgnore] public string LastOpenedText => LastOpened == default ? "从未打开" : LastOpened.LocalDateTime.ToString("yyyy-MM-dd HH:mm");
+    [JsonIgnore] public bool OpenedRecently => LastOpened != default && (DateTime.Today - LastOpened.LocalDateTime.Date).Days is >= 0 and < 7;
+    [JsonIgnore] public string StateText => string.Join(" · ", new[]
+    {
+        PathAvailable == false ? "路径不可用" : null,
+        IsCurrentWorkspace ? "当前工作区" : null,
+        IsStarred ? "星标" : null,
+        OpenedRecently ? (LastOpened.LocalDateTime.Date == DateTime.Today ? "今天打开" : "近期打开") : null,
+    }.Where(text => text is not null));
+
+    public void UpdatePresentation(bool starred, bool currentWorkspace)
+    {
+        if (IsStarred == starred && IsCurrentWorkspace == currentWorkspace) return;
+        IsStarred = starred; IsCurrentWorkspace = currentWorkspace;
+        OnChanged(nameof(IsStarred)); OnChanged(nameof(IsCurrentWorkspace)); OnChanged(nameof(StateText));
+    }
+
+    public void UpdateStatistics(int notes, bool available, bool partial = false)
+    {
+        NoteCount = notes; PathAvailable = available; StatisticsReady = true; StatisticsPartial = partial;
+        OnChanged(nameof(StatisticsReady)); OnChanged(nameof(PathAvailable)); OnChanged(nameof(CountText)); OnChanged(nameof(StateText));
+    }
 
     // Relative paths (within this notebook's folder) of every note open in a tab when
     // the notebook was last left, in tab order. Restored on launch when "恢复上次笔记本"
@@ -83,14 +128,14 @@ public sealed class Notebook : INotifyPropertyChanged
     public string Initial => string.IsNullOrEmpty(Name) ? "?" : Name.Substring(0, 1).ToUpperInvariant();
 
     [JsonIgnore]
-    public string CountText => $"{NoteCount} 篇笔记";
+    public string CountText => PathAvailable == false ? "— 篇笔记" : StatisticsReady ? $"{(StatisticsPartial ? "至少 " : "")}{NoteCount} 篇笔记" : "正在统计";
 
     [JsonIgnore]
     public bool HasCover => !string.IsNullOrWhiteSpace(CoverImagePath) && File.Exists(CoverImagePath);
 
     // The cover bitmap (or null → the initial-letter placeholder shows instead).
     [JsonIgnore]
-    public ImageSource? CoverImage => HasCover ? new BitmapImage(new Uri(CoverImagePath!)) : null;
+    public ImageSource? CoverImage => HasCover ? new BitmapImage(new Uri(CoverImagePath!)) { DecodePixelWidth = 1024 } : null;
 
     [JsonIgnore]
     public Visibility CoverVisibility => HasCover ? Visibility.Visible : Visibility.Collapsed;

@@ -16,7 +16,7 @@ public class ImageMenuHandler : IIpcHandler
     // Width=当前显示宽度（如 "60%"，空=自适应）；Radius/Border=圆角/边框 px（null=未设）；FlipH/FlipV=翻转态。
     public record ImageMenuInfo(
         double X, double Y, string Src, string Abs, string Crop, bool Grouped,
-        string Width, int? Radius, int? Border, bool FlipH, bool FlipV);
+        string Width, string Align, int? Radius, int? Border, bool FlipH, bool FlipV, int Count, string[] Mixed, string[] Paths, int ContextId);
 
     public event Action<ImageMenuInfo>? MenuRequested;
 
@@ -31,11 +31,16 @@ public class ImageMenuHandler : IIpcHandler
         string crop = p.TryGetProperty("crop", out var ce) ? ce.GetString() ?? "" : "";
         bool grouped = p.TryGetProperty("grouped", out var ge) && ge.ValueKind == JsonValueKind.True;
         string width = p.TryGetProperty("width", out var we) ? we.GetString() ?? "" : "";
+        string align = p.TryGetProperty("align", out var alignElement) ? alignElement.GetString() ?? "center" : "center";
         int? radius = p.TryGetProperty("radius", out var re) && re.ValueKind == JsonValueKind.Number ? re.GetInt32() : null;
         int? border = p.TryGetProperty("border", out var be) && be.ValueKind == JsonValueKind.Number ? be.GetInt32() : null;
         bool flipH = p.TryGetProperty("flipH", out var fhe) && fhe.ValueKind == JsonValueKind.True;
         bool flipV = p.TryGetProperty("flipV", out var fve) && fve.ValueKind == JsonValueKind.True;
-        MenuRequested?.Invoke(new ImageMenuInfo(x, y, src, abs, crop, grouped, width, radius, border, flipH, flipV));
+        int count = p.TryGetProperty("count", out var countElement) ? countElement.GetInt32() : 1;
+        string[] mixed = p.TryGetProperty("mixed", out var mixedElement) ? mixedElement.EnumerateArray().Select(item => item.GetString() ?? "").ToArray() : [];
+        string[] paths = p.TryGetProperty("paths", out var pe) ? pe.EnumerateArray().Select(e => e.GetString() ?? "").ToArray() : [string.IsNullOrEmpty(abs) ? src : abs];
+        int contextId = p.TryGetProperty("contextId", out var ci) ? ci.GetInt32() : 0;
+        MenuRequested?.Invoke(new ImageMenuInfo(x, y, src, abs, crop, grouped, width, align, radius, border, flipH, flipV, count, mixed, paths, contextId));
         return Task.FromResult<JsonElement?>(null);
     }
 }

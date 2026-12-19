@@ -1,0 +1,43 @@
+/* 演示独立页面：正文宽度固定，缩放不重排文字，批注始终使用原始文档坐标。 */
+html, body { overflow: hidden; height: 100%; }
+/* 滚动由 viewport 独占；根页面不能再为滚动条预留一条空隙。 */
+html { scrollbar-gutter: auto; }
+body { user-select: none; }
+#viewport { position: fixed; inset: 0; overflow: auto; overflow-anchor: none; touch-action: none; }
+#viewport, #viewport * { scrollbar-width: thin; scrollbar-color: var(--mica-scrollbar-thumb) transparent; }
+#viewport::-webkit-scrollbar, #viewport *::-webkit-scrollbar { width: 6px; height: 6px; }
+#viewport::-webkit-scrollbar-corner { background: transparent; }
+#stage { position: relative; min-height: 100%; }
+#paper { position: absolute; top: 0; transform-origin: top left; width: 1000px; }
+#document.editor { box-sizing: border-box; padding: 64px 70px 160px; min-height: 100vh; caret-color: transparent; }
+#document, #document * { cursor: inherit; }
+#document [data-presentation-anchor] { scroll-margin-top: 36px; }
+#document p:empty { min-height: 1.7em; }
+/* 复用正常代码块卡片和顶部；静态行号不创建编辑器或参与源码文本。 */
+#document pre.presentation-code { margin: 0; white-space: pre; overflow-x: auto; padding: 6px 0; background: transparent; border: 0; border-radius: 0; }
+#document pre.presentation-code code { display: block; font-family: var(--mica-font-mono); font-size: 13px; line-height: 1.6; white-space: pre; background: none; color: var(--cm-fg); counter-reset: code-line; }
+#document .presentation-code-line { display: block; min-height: 1.6em; padding-left: 4.5em; position: relative; }
+#document .presentation-code-line::before { counter-increment: code-line; content: counter(code-line); position: absolute; left: 0; width: 3em; padding-right: 8px; text-align: right; color: var(--mica-fg-muted); }
+#document .presentation-math { padding: 20px 0; overflow-x: auto; }
+#document .mica-image-group { display: flex; flex-direction: column; gap: 8px; }
+#document .mica-gallery-row { display: flex; gap: 8px; }
+#document .mica-gallery-row .mica-image-wrap { flex-basis: 0; min-width: 0; flex-grow: 1; }
+#document .mica-gallery-row img { width: 100%; }
+#document input { pointer-events: none; }
+#document li[data-item-type="task"][data-checked="true"] > p { text-decoration: line-through; }
+.presentation-token-keyword { color: var(--cm-keyword); }
+.presentation-token-string { color: var(--cm-string); }
+.presentation-token-comment { color: var(--cm-comment); }
+.presentation-token-number { color: var(--cm-number); }
+.presentation-token-type { color: var(--cm-type); }
+.presentation-token-function { color: var(--cm-function); }
+.presentation-token-property { color: var(--cm-property); }
+.presentation-token-tag { color: var(--cm-tag); }
+#ink { position: fixed; inset: 0; pointer-events: none; }
+#laser { position: fixed; width: 18px; height: 18px; margin: -9px; border-radius: 50%; background: #ff3535; box-shadow: 0 0 0 4px #ff353530, 0 0 20px #ff3535; pointer-events: none; }
+#blackout { position: fixed; inset: 0; background: #000; z-index: 20; }
+body[data-tool="pointer"] #viewport { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='48' viewBox='0 0 40 48'%3E%3Cpath d='M4 3L4 36L13 28L21 44L28 40L20 25L33 24Z' fill='white' stroke='%23202020' stroke-width='2'/%3E%3C/svg%3E") 4 3, default; }
+body[data-tool="pan"] #viewport, body.panning #viewport { cursor: grab; }
+body.dragging #viewport { cursor: grabbing; }
+body[data-tool="pen"] #viewport, body[data-tool="highlight"] #viewport, body[data-tool="rect"] #viewport, body[data-tool="ellipse"] #viewport { cursor: crosshair; }
+body[data-tool="laser"] #viewport { cursor: none; }

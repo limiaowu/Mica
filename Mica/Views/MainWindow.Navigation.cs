@@ -42,7 +42,7 @@ public sealed partial class MainWindow
             case "Workspace":
                 // From an overlay page → back to the editor with the panel open; already in the
                 // editor → toggle the tree/大纲 panel.
-                if (!InEditorView)
+                if (!InEditorView || _starredMode || _recentMode)
                 {
                     NavigateTo(new ViewState(ViewKind.Files, null));
                     SetSidebarVisible(true);
@@ -51,6 +51,13 @@ public sealed partial class MainWindow
                 {
                     SetSidebarVisible(TreePanel.Visibility != Visibility.Visible);
                 }
+                break;
+            case "Starred":
+            case "Recent":
+                var kind = tag == "Starred" ? ViewKind.Starred : ViewKind.Recent;
+                if (InEditorView && CurrentEditorViewKind == kind)
+                    SetSidebarVisible(TreePanel.Visibility != Visibility.Visible);
+                else NavigateTo(new ViewState(kind, null));
                 break;
             case "Notebooks":
                 NavigateTo(new ViewState(ViewKind.Home, null));
@@ -120,7 +127,16 @@ public sealed partial class MainWindow
                 ShowHomeInternal();
                 break;
             case ViewKind.Files:
+                _starredMode = false;
+                _recentMode = false;
                 ShowFilesInternal();
+                UpdateOutlineVisibility();
+                break;
+            case ViewKind.Starred:
+            case ViewKind.Recent:
+                if (s.Kind == ViewKind.Starred ? _settings.ShowSidebarStarred : _settings.ShowSidebarRecent)
+                    ShowSidebarShortcuts(s.Kind == ViewKind.Recent);
+                else ApplyViewState(new ViewState(ViewKind.Files, null));
                 break;
             case ViewKind.Detail:
                 var nb = _settings.Notebooks.FirstOrDefault(n => n.Id == s.NotebookId);
@@ -153,7 +169,7 @@ public sealed partial class MainWindow
         SettingsView.Visibility = Visibility.Collapsed;
         MaintenanceView.Visibility = Visibility.Collapsed;
         NotebookHomeView.Visibility = Visibility.Visible;
-        NavView.SelectedItem = NotebooksNavItem;
+        NavView.SelectedItem = _settings.ShowSidebarNotebooks ? NotebooksNavItem : null;
         // The centered notebook switcher is an editor-scoped affordance; hide the whole
         // DropDownButton (not just its text) on the notebook pages so only an empty
         // chevron isn't left dangling near the window caption buttons.
@@ -167,11 +183,14 @@ public sealed partial class MainWindow
         SettingsView.Visibility = Visibility.Collapsed;
         MaintenanceView.Visibility = Visibility.Collapsed;
         EditorSurface.Visibility = Visibility.Visible;
+        if (_fileService.CurrentFolder is not null)
+            RefreshNotebookMarkers();
         UpdateVaultNameVisibility();
-        // 工作区 represents the editor surface; keep it selected in the nav. The 工作区/大纲
-        // switch lives on the panel pill.
-        NavView.SelectedItem = WorkspaceNavItem;
+        // 同一个编辑器承载工作区、星标和最近打开；导航高亮跟随当前侧栏入口。
+        NavView.SelectedItem = _starredMode ? StarredNavItem : _recentMode ? RecentNavItem : WorkspaceNavItem;
         UpdateSidebarToggle();
+        UpdateWorkspaceEmptyState();
+        UpdateEditorChrome();
     }
 
     private void ShowDetailInternal(Notebook nb)
@@ -184,7 +203,7 @@ public sealed partial class MainWindow
         SettingsView.Visibility = Visibility.Collapsed;
         MaintenanceView.Visibility = Visibility.Collapsed;
         NotebookDetailView.Visibility = Visibility.Visible;
-        NavView.SelectedItem = NotebooksNavItem;
+        NavView.SelectedItem = _settings.ShowSidebarNotebooks ? NotebooksNavItem : null;
         UpdateVaultNameVisibility();
     }
 
@@ -198,7 +217,7 @@ public sealed partial class MainWindow
         NotebookDetailView.Visibility = Visibility.Collapsed;
         SettingsView.Visibility = Visibility.Collapsed;
         MaintenanceView.Visibility = Visibility.Visible;
-        NavView.SelectedItem = NotebooksNavItem;
+        NavView.SelectedItem = _settings.ShowSidebarNotebooks ? NotebooksNavItem : null;
         UpdateVaultNameVisibility();
     }
 

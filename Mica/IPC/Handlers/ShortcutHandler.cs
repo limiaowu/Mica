@@ -12,7 +12,7 @@ public class ShortcutHandler : IIpcHandler
 {
     public string Method => "host.shortcut";
 
-    public event Action<string>? ShortcutInvoked;
+    public event Action<string, int?>? ShortcutInvoked;
 
     public Task<JsonElement?> HandleAsync(JsonElement? parameters)
     {
@@ -21,7 +21,13 @@ public class ShortcutHandler : IIpcHandler
         if (parameters.Value.TryGetProperty("action", out var actionEl)
             && actionEl.GetString() is { } action)
         {
-            ShortcutInvoked?.Invoke(action);
+            int? targetGalleryPos = null;
+            if (parameters.Value.TryGetProperty("targetGalleryPos", out var targetEl)
+                && targetEl.TryGetInt32(out var parsedPos))
+            {
+                targetGalleryPos = parsedPos;
+            }
+            ShortcutInvoked?.Invoke(action, targetGalleryPos);
         }
 
         return Task.FromResult<JsonElement?>(null);

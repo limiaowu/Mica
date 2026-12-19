@@ -23,7 +23,7 @@ function getOverlay(): HTMLDivElement {
 }
 // 由 main.ts theme.update 调：把暗色状态同步到浮层（否则浮层始终亮色配色）。
 export function setTableOverlayDark(on: boolean) { getOverlay().classList.toggle('dark', on); }
-// 供其它浮动 UI 复用同一个 body 外非缩放浮层（逃离 zoom、自带 .dark）。当前仅 reorder 用。
+// 供排序把手、行内公式预览复用 body 外非缩放浮层（逃离裁剪和 zoom、自带 .dark）。
 export function getEditorOverlay(): HTMLDivElement { return getOverlay(); }
 
 // ===== reorder 管理器 =====

@@ -12,10 +12,10 @@ public sealed class FileService
     public string? FolderName => CurrentFolder is null ? null : Path.GetFileName(CurrentFolder);
 
     public event EventHandler? FolderChanged;
-    // 外部（资源管理器等）改动当前笔记本目录结构时触发——已防抖、已排除 Mica 自身操作。订阅方据此刷新树。
+    // 外部（资源管理器等）改动当前工作区目录结构时触发——已防抖、已排除 Mica 自身操作。订阅方据此刷新树。
     public event EventHandler? ExternalChanged;
 
-    // 只监视「当前活动笔记本」一个目录（切笔记本时重挂；其他笔记本切回时整树重载，无需常驻监视）。
+    // 只监视当前目录树根（普通文件夹或笔记本）；切换工作区时重挂，无需常驻监视其他目录。
     private FileSystemWatcher? _watcher;
     private System.Threading.Timer? _fsDebounce;
     private int _internalBusy;                              // >0：Mica 正在自己改盘
@@ -26,6 +26,8 @@ public sealed class FileService
     {
         if (!Directory.Exists(path))
             throw new DirectoryNotFoundException(path);
+        path = Path.GetFullPath(path);
+        if (string.Equals(CurrentFolder, path, StringComparison.OrdinalIgnoreCase)) return;
         CurrentFolder = path;
         StartWatching(path);
         FolderChanged?.Invoke(this, EventArgs.Empty);
@@ -46,7 +48,13 @@ public sealed class FileService
     // 括住，期间+尾随 SuppressTail 内的事件都判为「自己干的」忽略。两招叠加后剩下的就只有真正的外部改动。
 
     // 标记一次内部磁盘操作的开始/结束（用 try/finally 包住每个改盘方法）。
-    private void BeginInternal() => System.Threading.Interlocked.Increment(ref _internalBusy);
+    private long _treeRevision;
+    public long TreeRevision => System.Threading.Interlocked.Read(ref _treeRevision);
+    private void BeginInternal()
+    {
+        System.Threading.Interlocked.Increment(ref _treeRevision);
+        System.Threading.Interlocked.Increment(ref _internalBusy);
+    }
     private void EndInternal()
     {
         if (System.Threading.Interlocked.Decrement(ref _internalBusy) == 0)
@@ -54,6 +62,7 @@ public sealed class FileService
     }
     private bool IsSelfActivity =>
         System.Threading.Volatile.Read(ref _internalBusy) > 0 || DateTime.UtcNow < _suppressUntil;
+    public bool IsInternalActivity => IsSelfActivity;
 
     private void StartWatching(string path)
     {
@@ -184,19 +193,46 @@ public sealed class FileService
         finally { EndInternal(); }
     }
 
+    // 在任意已注册笔记本目录中创建文件夹，供保存目标目录树使用。
+    // 与当前文件树的 CreateFolder 一样自动去重，并统一进入文件监视器的内部操作静默区。
+    public string CreateFolderAt(string parentPath, string name)
+    {
+        BeginInternal();
+        try
+        {
+            var parent = Path.GetFullPath(parentPath);
+            var actual = Path.Combine(parent, name);
+            for (var i = 1; Directory.Exists(actual) || File.Exists(actual); i++)
+                actual = Path.Combine(parent, $"{name} ({i})");
+            Directory.CreateDirectory(actual);
+            return actual;
+        }
+        finally { EndInternal(); }
+    }
+
     // Rename/move a file or folder. Works for both since File.Move/Directory.Move
     // share the same semantics here; we pick based on what exists at the source.
     // 连带搬其 .mica 资产 + 改写笔记里的 <img src>（复用 CarryAssetsAsync，与拖拽/粘贴同一套），
     // 否则重命名带图笔记会让 .mica 图变孤儿、src 断链。
     public async Task RenameEntryAsync(string relPath, string newRelPath, CancellationToken ct = default)
     {
+        if (CurrentFolder is null) throw new InvalidOperationException("No folder is open.");
+        await RenameEntryAsync(relPath, newRelPath, CurrentFolder, ct);
+    }
+
+    // 指定笔记本根执行重命名，使保存目标目录树也能安全操作非当前笔记本。
+    // 仍复用 CarryAssetsAsync：文件夹内笔记的 .mica 资产和相对图片路径会同步迁移。
+    public async Task RenameEntryAsync(
+        string relPath, string newRelPath, string notebookRoot, CancellationToken ct = default)
+    {
         BeginInternal();
         try
         {
+            var root = Path.GetFullPath(notebookRoot);
             relPath = relPath.Replace('\\', '/').Trim('/');
             newRelPath = newRelPath.Replace('\\', '/').Trim('/');
-            var src = GetFullPath(relPath);
-            var newFull = GetFullPath(newRelPath);
+            var src = Path.GetFullPath(Path.Combine(root, relPath.Replace('/', Path.DirectorySeparatorChar)));
+            var newFull = Path.GetFullPath(Path.Combine(root, newRelPath.Replace('/', Path.DirectorySeparatorChar)));
             var newDir = Path.GetDirectoryName(newFull);
             if (newDir is not null && !Directory.Exists(newDir))
                 Directory.CreateDirectory(newDir);
@@ -204,8 +240,8 @@ public sealed class FileService
             if (isDir) Directory.Move(src, newFull);
             else File.Move(src, newFull);
 
-            // 重命名＝同笔记本移动，源/目标根都是 CurrentFolder，资产用移动。
-            await CarryAssetsAsync(relPath, CurrentFolder!, newRelPath, CurrentFolder!, src, newFull, isDir, assetMove: true, ct);
+            // 重命名＝同笔记本移动，源/目标根相同，资产用移动。
+            await CarryAssetsAsync(relPath, root, newRelPath, root, src, newFull, isDir, assetMove: true, ct);
         }
         finally { EndInternal(); }
     }
@@ -225,6 +261,18 @@ public sealed class FileService
         try { DeletePath(GetFullPath(relPath), isDir: true, permanent); }
         finally { EndInternal(); }
         return Task.CompletedTask;
+    }
+
+    // 删除任意笔记本中的文件夹及其集中式 .mica 资产。保存目标目录树和主文件树共享同一删除语义。
+    public void DeleteFolderAt(string fullPath, string notebookRoot, bool permanent)
+    {
+        BeginInternal();
+        try
+        {
+            DeleteNoteAssets(fullPath, notebookRoot, isDirectory: true, permanent);
+            DeletePath(fullPath, isDir: true, permanent);
+        }
+        finally { EndInternal(); }
     }
 
     // Delete an absolute path (file or folder). Used by both the file tree (via the
@@ -254,7 +302,7 @@ public sealed class FileService
             fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
         };
         var rc = SHFileOperation(ref op);
-        if (rc != 0)
+        if (rc != 0 || op.fAnyOperationsAborted != 0)
             throw new IOException($"SHFileOperation(delete) failed with code 0x{rc:X} for {fullPath}");
     }
 
@@ -331,6 +379,49 @@ public sealed class FileService
 
             var dest = DedupePath(Path.Combine(imageDir, MakeImageFileName(sourceName, ext)));
             await File.WriteAllBytesAsync(dest, bytes, ct);
+            return Path.GetRelativePath(noteDir, dest).Replace('\\', '/');
+        }
+        finally { EndInternal(); }
+    }
+
+    // 文件来源直接流式复制。百兆图片若先 ReadAllBytes，会在生成预览前额外常驻一份巨大托管数组。
+    public async Task<string> SaveImageFromFileAsync(
+        string noteAbsPath, string? notebookRoot, string sourcePath, int mode,
+        CancellationToken ct = default)
+    {
+        var source = Path.GetFullPath(sourcePath);
+        var ext = SanitizeExt(Path.GetExtension(source).TrimStart('.'));
+        if (mode == 1)
+        {
+            // 用户明确选择内嵌 base64 时，最终 Markdown 本身就必须持有完整图片数据。
+            var bytes = await File.ReadAllBytesAsync(source, ct);
+            return $"data:{MimeForExt(ext)};base64,{Convert.ToBase64String(bytes)}";
+        }
+
+        BeginInternal();
+        try
+        {
+            var note = Path.GetFullPath(noteAbsPath);
+            var noteDir = Path.GetDirectoryName(note)!;
+            var imageDir = ResolveImageDirForMode(note, notebookRoot, mode);
+            Directory.CreateDirectory(imageDir);
+            var dest = DedupePath(Path.Combine(imageDir, MakeImageFileName(Path.GetFileName(source), ext)));
+            var created = false;
+            try
+            {
+                await using var input = new FileStream(source, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, 64 * 1024,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                await using var output = new FileStream(dest, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 64 * 1024, FileOptions.Asynchronous);
+                created = true;
+                await input.CopyToAsync(output, ct);
+            }
+            catch
+            {
+                try { if (created && File.Exists(dest)) File.Delete(dest); } catch { }
+                throw;
+            }
             return Path.GetRelativePath(noteDir, dest).Replace('\\', '/');
         }
         finally { EndInternal(); }
@@ -428,59 +519,105 @@ public sealed class FileService
     // src 形如「../.mica/assets/<rel>/img.png」，且 ../ 层数随笔记深度变化，故**每篇笔记按自身新旧位置重算完整相对前缀**
     // 再整体替换（不能只换中间段，否则跨层级/跨笔记本后 ../ 层数算错→「文件都对但图裂」）。当前目录/assets 模式的图与
     // .md 同级、随文件夹一起拷走、无需改写。
-    public async Task<string> TransferEntryAsync(string srcFull, string srcRoot, string destParentRel, bool isCopy, CancellationToken ct = default)
+    public async Task<string> TransferEntryAsync(string srcFull, string srcRoot, string destParentRel, bool isCopy,
+        CancellationToken ct = default, string? destinationRoot = null)
     {
-        if (CurrentFolder is null) throw new InvalidOperationException("No folder open.");
+        var destRoot = Path.GetFullPath(destinationRoot ?? CurrentFolder ?? throw new InvalidOperationException("No folder open."));
+        srcFull = Path.GetFullPath(srcFull);
+        srcRoot = Path.GetFullPath(srcRoot);
+        var isDir = Directory.Exists(srcFull);
+        if (!isDir && !File.Exists(srcFull)) throw new FileNotFoundException("源文件已不存在，请重新复制。", srcFull);
+        if (!InsideDirectory(srcRoot, srcFull) || PathEq(srcRoot, srcFull)) throw new IOException("源目录信息无效，不能搬运磁盘或资产根本身。");
+        destParentRel = (destParentRel ?? "").Replace('\\', '/').Trim('/');
+        var parent = Path.GetFullPath(Path.Combine(destRoot, destParentRel));
+        if (!InsideDirectory(destRoot, parent)) throw new IOException("目标超出工作区范围。");
+        if (!Directory.Exists(parent)) throw new DirectoryNotFoundException("目标文件夹不存在。");
+        if (PathEq(srcFull, parent) || (isDir && InsideDirectory(srcFull, parent))) throw new IOException("不能放入自身或自己的子文件夹。");
+        if (!isCopy && PathEq(Path.GetDirectoryName(srcFull)!, parent)) throw new IOException("源文件已经位于目标目录。");
+        RejectReparsePath(srcFull);
+        RejectReparsePath(parent);
+        if (isDir) RejectReparseTree(srcFull);
+        var srcRel = Path.GetRelativePath(srcRoot, srcFull).Replace('\\', '/');
+        var name = Path.GetFileName(srcFull);
+        var carriesNoteAssets = isDir || srcFull.EndsWith(".md", StringComparison.OrdinalIgnoreCase);
+        var baseRel = destParentRel.Length == 0 ? name : $"{destParentRel}/{name}";
+        // 同名文件夹、文件以及遗留资产目录都算占用，不覆盖任何已有数据。
+        var destRel = DedupeRel(baseRel, isDir, destRoot, reserveAssets: carriesNoteAssets);
+        var destFull = Path.GetFullPath(Path.Combine(destRoot, destRel));
+        bool sourceCleanupStarted = false;
+        bool ownsDestination = false;
+        var staging = Path.Combine(parent, ".mica-transfer-" + Guid.NewGuid().ToString("N"));
         BeginInternal();
         try
         {
-            srcFull = Path.GetFullPath(srcFull);
-            srcRoot = Path.GetFullPath(srcRoot);
-            var destRoot = Path.GetFullPath(CurrentFolder);
-            destParentRel = (destParentRel ?? "").Replace('\\', '/').Trim('/');
-
-            var isDir = Directory.Exists(srcFull);
-            var name = Path.GetFileName(srcFull);
-
-            var baseRel = destParentRel.Length == 0 ? name : $"{destParentRel}/{name}";
-            var destRel = DedupeRel(baseRel, isDir);
-            var destFull = GetFullPath(destRel);
-            var destParentDir = Path.GetDirectoryName(destFull);
-            if (destParentDir is not null) Directory.CreateDirectory(destParentDir);
-
-            var sameRoot = string.Equals(srcRoot.TrimEnd('\\', '/'), destRoot.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
-            var physicalMove = !isCopy && sameRoot; // 同根移动才用原生 Move；跨根移动＝复制+删源
-
-            // 1) 本体
-            if (physicalMove)
+            // 先准备完整副本，资产改写失败时源文档仍然完整。
+            await Task.Run(() =>
             {
-                if (isDir) Directory.Move(srcFull, destFull);
-                else File.Move(srcFull, destFull);
-            }
-            else
-            {
-                if (isDir) CopyDirectory(srcFull, destFull);
-                else File.Copy(srcFull, destFull, overwrite: false);
-            }
-
-            // 2+3) .mica 资产搬运 + 改写受影响笔记的 <img src>（支持跨根）。
-            var srcRel = Path.GetRelativePath(srcRoot, srcFull).Replace('\\', '/');
-            await CarryAssetsAsync(srcRel, srcRoot, destRel, destRoot, srcFull, destFull, isDir, assetMove: physicalMove, ct);
-
-            // 4) 任务1：单个 .md 还要携带其引用的同级/assets 散图（文件夹整体搬运时这些图本就在夹内、随之而走，无需处理）。
+                if (isDir) { CopyDirectory(srcFull, staging); Directory.Move(staging, destFull); }
+                else { File.Copy(srcFull, staging, overwrite: false); File.Move(staging, destFull); }
+            }, ct);
+            ownsDestination = true;
+            await CarryAssetsAsync(srcRel, srcRoot, destRel, destRoot, srcFull, destFull, isDir, assetMove: false, ct, allowOverwrite: false);
             if (!isDir && destFull.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
                 await CarryScatteredImagesAsync(srcFull, srcRoot, destFull, destRoot, ct);
-
-            // 跨根移动：本体已复制、资产已复制 → 删源本体 + 源 .mica 资产。
-            if (!isCopy && !sameRoot)
+            if (!isCopy)
             {
-                if (isDir) Directory.Delete(srcFull, recursive: true); else File.Delete(srcFull);
-                DeleteAssetDir(srcRoot, isDir ? srcRel : Path.ChangeExtension(srcRel, null)!);
+                // 删除前已完整生成目标。递归删除如果部分失败，绝不能再撤掉目标副本。
+                sourceCleanupStarted = true;
+                await Task.Run(() =>
+                {
+                    if (isDir) Directory.Delete(srcFull, recursive: true); else File.Delete(srcFull);
+                }, ct);
+                try { if (carriesNoteAssets) DeleteAssetDir(srcRoot, isDir ? srcRel : Path.ChangeExtension(srcRel, null)!); }
+                catch (Exception ex) { Serilog.Log.Warning(ex, "Moved source but could not clean old assets: {Source}", srcFull); }
             }
-
             return destRel;
         }
+        catch (Exception ex)
+        {
+            if (sourceCleanupStarted)
+                throw new FileTransferCleanupException(srcFull, destFull, ex);
+            // 只清理本次新建且位于固定目标根内的副本。共享散图不在此删除。
+            foreach (var owned in ownsDestination ? new[] { destFull, staging } : new[] { staging })
+            {
+                try
+                {
+                    if (!InsideDirectory(destRoot, owned) || PathEq(destRoot, owned)) continue;
+                    if (Directory.Exists(owned)) Directory.Delete(owned, recursive: true);
+                    else if (File.Exists(owned)) File.Delete(owned);
+                }
+                catch (Exception cleanup) { Serilog.Log.Warning(cleanup, "Could not remove incomplete transfer: {Path}", owned); }
+            }
+            throw;
+        }
         finally { EndInternal(); }
+    }
+
+    public sealed class FileTransferCleanupException(string source, string destination, Exception inner)
+        : IOException($"目标副本已完整写入 {destination}，但源文件未能完全删除。请检查两处文件后处理源文件，勿直接重复粘贴。", inner)
+    {
+        public string SourcePath { get; } = source;
+        public string DestinationPath { get; } = destination;
+    }
+
+    private static bool InsideDirectory(string root, string path) => PathEq(root, path) ||
+        Path.GetFullPath(path).StartsWith(Path.GetFullPath(root).TrimEnd('\\', '/') + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+    private static void RejectReparsePath(string path)
+    {
+        for (var current = path; !string.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
+            if ((File.Exists(current) || Directory.Exists(current)) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("暂不搬运符号链接或目录联接，请选择实际文件路径。");
+    }
+
+    private static void RejectReparseTree(string root)
+    {
+        foreach (var entry in Directory.EnumerateFileSystemEntries(root))
+        {
+            var attrs = File.GetAttributes(entry);
+            if ((attrs & FileAttributes.ReparsePoint) != 0) throw new IOException("文件夹内包含符号链接或目录联接，请单独处理该项目。");
+            if ((attrs & FileAttributes.Directory) != 0) RejectReparseTree(entry);
+        }
     }
 
     // 同笔记本便捷重载（保留既有调用方：创建副本/拖拽/同笔记本粘贴）。srcRel 相对当前笔记本。
@@ -490,12 +627,71 @@ public sealed class FileService
         return TransferEntryAsync(GetFullPath(srcRel.Replace('\\', '/').Trim('/')), CurrentFolder, destParentRel, isCopy, ct);
     }
 
+    // Save one markdown document to an arbitrary absolute destination. This is used by
+    // Save As for drafts and loose files; it reuses the same asset mover as rename/drag.
+    public async Task SaveNoteAsAsync(
+        string srcAbs, string srcRoot, string destAbs, string destRoot, bool moveSource,
+        CancellationToken ct = default)
+    {
+        BeginInternal();
+        try
+        {
+            srcAbs = Path.GetFullPath(srcAbs);
+            srcRoot = Path.GetFullPath(srcRoot);
+            destAbs = Path.GetFullPath(destAbs);
+            destRoot = Path.GetFullPath(destRoot);
+
+            if (PathEq(srcAbs, destAbs)) return;
+            if (!File.Exists(srcAbs)) throw new FileNotFoundException("Source note not found.", srcAbs);
+
+            var destDir = Path.GetDirectoryName(destAbs);
+            if (destDir is not null) Directory.CreateDirectory(destDir);
+
+            File.Copy(srcAbs, destAbs, overwrite: true);
+
+            var srcRel = Path.GetRelativePath(srcRoot, srcAbs).Replace('\\', '/');
+            var destRel = Path.GetRelativePath(destRoot, destAbs).Replace('\\', '/');
+            var sameRoot = PathEq(srcRoot, destRoot);
+            await CarryAssetsAsync(
+                srcRel, srcRoot, destRel, destRoot,
+                srcAbs, destAbs, isDir: false, assetMove: moveSource && sameRoot, ct);
+            await CarryScatteredImagesAsync(srcAbs, srcRoot, destAbs, destRoot, ct);
+
+            if (moveSource)
+            {
+                File.Delete(srcAbs);
+                if (!sameRoot)
+                    DeleteAssetDir(srcRoot, Path.ChangeExtension(srcRel, null)!);
+            }
+        }
+        finally { EndInternal(); }
+    }
+
+    // 冲突另存直接使用内存快照，不能先把它写回已有外部改动的源文件。
+    public async Task SaveSnapshotAsAsync(string srcAbs, string srcRoot, string body, string destAbs, string destRoot)
+    {
+        BeginInternal();
+        try
+        {
+            if (PathEq(srcAbs, destAbs)) throw new IOException("冲突副本必须使用其他路径。");
+            await File.WriteAllTextAsync(destAbs, body, Encoding.UTF8);
+            var srcRel = Path.GetRelativePath(srcRoot, srcAbs).Replace('\\', '/');
+            var destRel = Path.GetRelativePath(destRoot, destAbs).Replace('\\', '/');
+            await CarryAssetsAsync(srcRel, srcRoot, destRel, destRoot,
+                srcAbs, destAbs, isDir: false, assetMove: false, CancellationToken.None);
+            await CarryScatteredImagesAsync(srcAbs, srcRoot, destAbs, destRoot, CancellationToken.None);
+        }
+        finally { EndInternal(); }
+    }
+
     // 搬运笔记/文件夹时联动其 .mica 资产并改写笔记里的 <img src>——被搬运引擎与「重命名」共用，支持两端在不同笔记本根下。
     // assetMove=true 时移动资产目录（同根快路径）、false 时复制（跨根 / 复制粘贴）。
     private async Task CarryAssetsAsync(
         string srcRel, string srcRoot, string destRel, string destRoot,
-        string srcFull, string destFull, bool isDir, bool assetMove, CancellationToken ct)
+        string srcFull, string destFull, bool isDir, bool assetMove, CancellationToken ct, bool allowOverwrite = true)
     {
+        // 普通图片/二进制文件不拥有按笔记名组织的 .mica 资产，不能影响同名 .md。
+        if (!isDir && !srcFull.EndsWith(".md", StringComparison.OrdinalIgnoreCase)) return;
         // .mica 资产目录键（文件去扩展名、文件夹原样）
         var oldKeyRel = (isDir ? srcRel : Path.ChangeExtension(srcRel, null)!).Replace('\\', '/');
         var newKeyRel = (isDir ? destRel : Path.ChangeExtension(destRel, null)!).Replace('\\', '/');
@@ -505,16 +701,23 @@ public sealed class FileService
         if (Directory.Exists(oldAssetDir)
             && !string.Equals(oldAssetDir, newAssetDir, StringComparison.OrdinalIgnoreCase))
         {
+            RejectReparsePath(oldAssetDir);
+            RejectReparseTree(oldAssetDir);
+            RejectReparsePath(newAssetDir);
             Directory.CreateDirectory(Path.GetDirectoryName(newAssetDir)!);
-            if (Directory.Exists(newAssetDir)) Directory.Delete(newAssetDir, recursive: true); // 目标已存在则覆盖
+            if (Directory.Exists(newAssetDir))
+            {
+                if (!allowOverwrite) throw new IOException("目标资产目录已被占用，请重试以生成新的副本名称。");
+                Directory.Delete(newAssetDir, recursive: true);
+            }
             if (assetMove) Directory.Move(oldAssetDir, newAssetDir);
-            else CopyDirectory(oldAssetDir, newAssetDir);
+            else await Task.Run(() => CopyDirectory(oldAssetDir, newAssetDir), ct);
         }
 
         // 改写受影响笔记里的 <img src> 前缀（仅 .mica 集中式布局；每篇按自身新旧位置重算完整相对前缀，支持跨根）。
         var notes = isDir
             ? Directory.EnumerateFiles(destFull, "*.md", SearchOption.AllDirectories).ToList()
-            : [destFull];
+            : destFull.EndsWith(".md", StringComparison.OrdinalIgnoreCase) ? [destFull] : [];
         foreach (var newNoteAbs in notes)
         {
             // 该笔记搬运前的原始绝对路径（在源根下；仅用于算路径，move 后物理已不在也无妨）
@@ -588,6 +791,8 @@ public sealed class FileService
     // 返回最终文件名（仅名）。源==目标（同目录复制副本场景）直接返回原名。
     private static string PlaceImageFileCopy(string srcAbs, string destDir)
     {
+        RejectReparsePath(srcAbs);
+        RejectReparsePath(destDir);
         Directory.CreateDirectory(destDir);
         var name = Path.GetFileName(srcAbs);
         var destPath = Path.Combine(destDir, name);
@@ -888,16 +1093,39 @@ public sealed class FileService
     }
 
     // Append " (i)" until the rel path is free (mirrors CreateFileAsync/CreateFolder dedupe).
-    private string DedupeRel(string rel, bool isDir)
+    private string DedupeRel(string rel, bool isDir, string? root = null, bool reserveAssets = false)
     {
-        bool Taken(string r) => isDir ? Directory.Exists(GetFullPath(r)) : File.Exists(GetFullPath(r));
+        root ??= CurrentFolder ?? throw new InvalidOperationException("No folder open.");
+        bool Taken(string r)
+        {
+            var full = Path.GetFullPath(Path.Combine(root, r));
+            var assets = AssetDir(root, isDir ? r : Path.ChangeExtension(r, null)!);
+            return Directory.Exists(full) || File.Exists(full) ||
+                (reserveAssets && (Directory.Exists(assets) || File.Exists(assets)));
+        }
         if (!Taken(rel)) return rel;
         var parent = (Path.GetDirectoryName(rel) ?? "").Replace('\\', '/');
         var stem = isDir ? Path.GetFileName(rel) : Path.GetFileNameWithoutExtension(rel);
         var ext = isDir ? "" : Path.GetExtension(rel);
-        for (var i = 1; ; i++)
+        // 无冲突时上面已经返回原名；仅重名时解析末尾编号，保留中英文括号与空格风格。
+        var firstNumber = 1;
+        var separator = " ";
+        var open = "(";
+        var close = ")";
+        var suffix = System.Text.RegularExpressions.Regex.Match(stem,
+            @"^(?<base>.+?)(?<space>\s*)(?<open>[(（])(?<number>[0-9]+)(?<close>[)）])$");
+        if (suffix.Success && int.TryParse(suffix.Groups["number"].Value, out var number) && number < int.MaxValue
+            && (suffix.Groups["open"].Value == "(" ? suffix.Groups["close"].Value == ")" : suffix.Groups["close"].Value == "）"))
         {
-            var cand = (parent.Length == 0 ? "" : $"{parent}/") + $"{stem} ({i}){ext}";
+            stem = suffix.Groups["base"].Value;
+            separator = suffix.Groups["space"].Value;
+            open = suffix.Groups["open"].Value;
+            close = suffix.Groups["close"].Value;
+            firstNumber = number + 1;
+        }
+        for (long i = firstNumber; ; i++)
+        {
+            var cand = (parent.Length == 0 ? "" : $"{parent}/") + $"{stem}{separator}{open}{i}{close}{ext}";
             if (!Taken(cand)) return cand;
         }
     }
@@ -982,13 +1210,17 @@ public sealed class FileService
         return Path.Combine(CurrentFolder, relPath);
     }
 
-    private static ObservableCollection<FileNode> ScanDirectory(string dirPath, string root)
+    public static ObservableCollection<FileNode> ScanTree(string root, CancellationToken cancellation) => ScanDirectory(root, root, cancellation);
+
+    private static ObservableCollection<FileNode> ScanDirectory(string dirPath, string root, CancellationToken cancellation = default)
     {
         var dirs = new List<FileNode>();
         var files = new List<FileNode>();
 
-        foreach (var entry in Directory.EnumerateFileSystemEntries(dirPath))
+        foreach (var entry in Directory.EnumerateFileSystemEntries(dirPath, "*", new EnumerationOptions
+        { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint, RecurseSubdirectories = false }))
         {
+            cancellation.ThrowIfCancellationRequested();
             var name = Path.GetFileName(entry);
             if (name.StartsWith('.') || name.StartsWith("~$")) continue;
 
@@ -1001,7 +1233,7 @@ public sealed class FileService
                     Name = name,
                     RelPath = relPath,
                     IsDirectory = true,
-                    Children = ScanDirectory(entry, root)
+                    Children = ScanDirectory(entry, root, cancellation)
                 });
             }
             else if (name.EndsWith(".md", StringComparison.OrdinalIgnoreCase))

@@ -32,6 +32,16 @@ public class IpcMessage
     public bool IsResponse => Id.HasValue && Method is null;
     public bool IsNotification => !Id.HasValue && Method is not null;
 
+    public static IpcMessage CreateRequest(int id, string method, object? parameters)
+    {
+        return new IpcMessage
+        {
+            Id = id,
+            Method = method,
+            Params = parameters is not null ? JsonSerializer.SerializeToElement(parameters) : null
+        };
+    }
+
     public static IpcMessage CreateResponse(int id, object? result)
     {
         return new IpcMessage

@@ -1,8 +1,4 @@
-// HTML 表格节点（替换 GFM 管道表格）。
-//
-// 为什么换：GFM 管道表格无法表达「合并单元格 / 多级表头 / 每表样式」。本模块用 prosemirror-tables 的
-// tableNodes 自建一套节点，**不强制表头行**（td/th 可任意混排 → 天然支持多级表头），并把整棵表
-// 序列化成真实 `<table>…</table>` HTML 存进 .md。
+// GFM 和扩展 HTML 共用同一套可编辑表格节点。保存时优先写管道表格，只有超出 GFM 表达范围才写 HTML。
 //
 // 存储约定（见 docs/表格HTML改造计划.md）：
 //   - 结构性（colspan/rowspan、列对齐 text-align、整表对齐 margin）→ 标准内联 HTML/style，跨应用可移植；
@@ -12,6 +8,8 @@
 // 关键：**toDOM（编辑器内实时渲染）** 可以把 radius/border 直接写成内联 style 好让编辑器即时生效；
 // **serializeTable（写进 .md）** 则写成 data-* 属性保持 .md 干净。两者都从同一份 node.attrs 派生。
 import { DOMParser as PMDOMParser, DOMSerializer, Fragment, Slice } from '@milkdown/prose/model';
+import { writeEditorClipboard } from './nativeClipboard';
+import { hasImageExtensions, type ImageAttrs } from './imageNode';
 import type { Node as ProseNode, Schema, ResolvedPos } from '@milkdown/prose/model';
 import {
   tableNodes,
@@ -37,11 +35,12 @@ import {
   deleteTable,
 } from '@milkdown/prose/tables';
 import { keymap } from '@milkdown/prose/keymap';
-import { Plugin, Selection, TextSelection, NodeSelection } from '@milkdown/prose/state';
+import { Plugin, PluginKey, Selection, TextSelection, NodeSelection } from '@milkdown/prose/state';
 import type { EditorState, Transaction } from '@milkdown/prose/state';
 import { Decoration, DecorationSet } from '@milkdown/prose/view';
 import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
 import { $nodeSchema, $prose, $remark } from '@milkdown/utils';
+import { requestBoundaryBlockDelete, setBlockEdgeSelection } from './core/blockBoundary';
 
 export type CellAlign = 'left' | 'center' | 'right';
 export type TableAlign = 'left' | 'center' | 'right';
@@ -108,6 +107,44 @@ function unwrapSingleParagraph(html: string): string {
   return html;
 }
 
+function pipeTableAlignment(table: ProseNode): (CellAlign | null)[] | null {
+  const { width, radius, border, preset, caption } = table.attrs;
+  if (width !== 'full' || radius > 0 || (border != null && border !== 1) ||
+      (preset && preset !== 'plain') || caption) return null;
+  const align: (CellAlign | null)[] = [];
+  const header = table.firstChild;
+  if (!header?.childCount) return null;
+  for (let col = 0; col < header.childCount; col++) align.push(header.child(col).attrs.alignment);
+  for (let row = 0; row < table.childCount; row++) {
+    const cells = table.child(row);
+    if (cells.childCount !== align.length) return null;
+    for (let col = 0; col < cells.childCount; col++) {
+      const cell = cells.child(col);
+      const attrs = cell.attrs;
+      const paragraph = cell.firstChild;
+      if (cell.type.name !== (row === 0 ? 'table_header' : 'table_cell') ||
+          attrs.rowspan !== 1 || attrs.colspan !== 1 || attrs.colwidth ||
+          attrs.background || attrs.textColor || (attrs.alignment ?? 'left') !== (align[col] ?? 'left') ||
+          cell.childCount !== 1 || !paragraph) return null;
+      if (paragraph.type.name === 'image' && !hasImageExtensions(paragraph.attrs as ImageAttrs) &&
+          ![paragraph.attrs.src, paragraph.attrs.alt, paragraph.attrs.title].some(value => /[|\r\n]/.test(value ?? ''))) continue;
+      if (paragraph.type.name !== 'paragraph') return null;
+      if (/^\s|\s$/.test(paragraph.textContent)) return null;
+      for (let i = 0; i < paragraph.childCount; i++) {
+        const inline = paragraph.child(i);
+        if (!inline.isText && inline.type.name !== 'hardbreak') return null;
+        const value = inline.text ?? '';
+        if (/[\r\n]/.test(value)) return null;
+        // 这些源码直接交给 stringify，未经 GFM 的管道转义。保留 HTML 后备格式以免拆成两格。
+        if (value.includes('|') && inline.marks.some(mark =>
+          ['mica_inline_math_source', 'mica_html_inline_source', 'mica_inline_link_source',
+            'mica_inline_format_marker'].includes(mark.type.name))) return null;
+      }
+    }
+  }
+  return align;
+}
+
 // PM 表格节点 → 单行 `<table>` HTML（**无空行**，否则 remark 会把它拆成多个 html 节点而解析失败）。
 function serializeTable(node: ProseNode): string {
   const serializer = DOMSerializer.fromSchema(node.type.schema);
@@ -122,6 +159,7 @@ function serializeTable(node: ProseNode): string {
       const rowspan = cell.attrs.rowspan as number;
       if (colspan && colspan !== 1) a.push(`colspan="${colspan}"`);
       if (rowspan && rowspan !== 1) a.push(`rowspan="${rowspan}"`);
+      if (cell.attrs.colwidth) a.push(`data-colwidth="${cell.attrs.colwidth.join(',')}"`);
       // 单元格内联样式：对齐 + 底色 + 文字色（都从 cell.attrs 派生，往返靠各属性的 getFromDOM/setDOMAttr）。
       const styleParts: string[] = [];
       const align = cell.attrs.alignment as CellAlign | null;
@@ -140,11 +178,11 @@ function serializeTable(node: ProseNode): string {
     rowsHtml.push(`<tr>${cellsHtml.join('')}</tr>`);
   });
 
-  const { align, width, radius, border, preset } = node.attrs;
-  const noRadius = preset === '3line' || preset === 'borderless'; // 三线表/无框线强制直角，不写圆角
+  const { align, width, radius, border, preset, caption } = node.attrs;
   const tableAttrs: string[] = [`class="${tableClass(preset)}"`];
+  if (caption) tableAttrs.push(`data-caption="${escapeAttr(String(caption))}"`);
   if (width === 'auto') tableAttrs.push('data-width="auto"');
-  if (radius != null && !noRadius) tableAttrs.push(`data-radius="${radius}"`);
+  if (radius != null) tableAttrs.push(`data-radius="${radius}"`);
   if (border != null) tableAttrs.push(`data-border="${border}"`);
   // 整表对齐只在 auto 宽度下有意义（full 时占满，margin 无效）；style 仍写出以保可移植。
   const style = width === 'auto' ? tableAlignStyle(align) : '';
@@ -157,8 +195,10 @@ function serializeTable(node: ProseNode): string {
 export function parseHtmlTable(schema: Schema, html: string): ProseNode | null {
   const trimmed = html.trim();
   if (!trimmed) return null;
-  const wrapper = window.document.createElement('div');
-  wrapper.innerHTML = trimmed;
+  // 解析容器保持惰性，避免原始本地图在 PM 接管前按编辑器页面地址发起加载。
+  const template = window.document.createElement('template');
+  template.innerHTML = trimmed;
+  const wrapper = template.content;
   if (!wrapper.querySelector('table')) return null;
   const parser = PMDOMParser.fromSchema(schema);
   const docNode = parser.parse(wrapper);
@@ -212,6 +252,7 @@ export const tableSchema = $nodeSchema('table', () => ({
     radius: { default: null },
     border: { default: null },
     preset: { default: null },
+    caption: { default: '' },
   },
   parseDOM: [
     {
@@ -235,41 +276,94 @@ export const tableSchema = $nodeSchema('table', () => ({
           radius: radiusRaw != null && radiusRaw !== '' ? Number(radiusRaw) : null,
           border: borderRaw != null && borderRaw !== '' ? Number(borderRaw) : null,
           preset,
+          caption: dom.getAttribute('data-caption') ?? '',
         };
       },
     },
   ],
   toDOM: (node: ProseNode) => {
-    const { align, width, radius, border, preset } = node.attrs;
+    const { align, width, radius, border, preset, caption } = node.attrs;
     const noRadius = preset === '3line' || preset === 'borderless'; // 三线表/无框线强制直角（圆角会让贯穿线显得断/弯）
     const attrs: Record<string, string> = { class: tableClass(preset) };
     if (width === 'auto') attrs['data-width'] = 'auto';
-    if (radius != null && !noRadius) attrs['data-radius'] = String(radius);
+    if (radius != null) attrs['data-radius'] = String(radius);
     if (border != null) attrs['data-border'] = String(border);
     // 实时渲染：把宽度/对齐/圆角/线宽直接写成内联 style（圆角靠 border-collapse:separate+overflow:hidden
     // 裁切，见 editor.css）；线宽给单元格用的 CSS 变量。full 宽度 → width:100%；auto → 不写宽度（CSS auto）+ margin 对齐。
     const styleParts: string[] = [];
     if (width === 'auto') styleParts.push(tableAlignStyle(align));
     else styleParts.push('width:100%;');
-    if (radius != null && !noRadius) styleParts.push(`border-radius:${radius}px;`);
+    if (radius != null && !noRadius) {
+      styleParts.push(`border-radius:${radius}px;`);
+      styleParts.push(`--mica-table-radius:${radius}px;`);
+    }
     if (border != null) styleParts.push(`--mica-table-border-width:${border}px;`);
     const style = styleParts.join('');
     if (style) attrs.style = style;
-    // 外包一层 overflow-x:auto 容器：宽表只在「这层」内横向滚动，不再撑出整个文档的横向滚动条（见 editor.css）。
-    // 仅实时渲染加这层；序列化(serializeTable)/反序列化(parseHtmlTable) 都不涉及它，.md 里仍是裸 <table>。
-    return ['div', { class: 'mica-table-scroll' }, ['table', attrs, ['tbody', 0]]];
+    // 外层只承载横向滚动和整块几何；旧 caption 属性继续往返，避免保存旧文档时静默丢数据，
+    // 但编辑器不再渲染或编辑表题。
+    const wrapperAttrs: Record<string, string> = {
+      class: 'mica-table-scroll',
+      'data-width': width === 'auto' ? 'auto' : 'full',
+      'data-align': align ?? 'left',
+      'data-caption': String(caption ?? ''),
+      style: `--mica-table-radius:${noRadius ? 0 : radius ?? 0}px;`,
+    };
+    return ['div', wrapperAttrs, ['table', attrs, ['tbody', 0]]];
   },
   parseMarkdown: {
-    match: (node) => node.type === 'mica_html_table',
-    runner: (state, node) => {
-      const pmNode = parseHtmlTable(state.schema, String(node.value ?? ''));
-      if (pmNode) state.push(pmNode);
+    match: (node) => node.type === 'table' || node.type === 'mica_html_table',
+    runner: (state, node, type) => {
+      if (node.type === 'mica_html_table') {
+        const pmNode = parseHtmlTable(state.schema, String(node.value ?? ''));
+        if (pmNode) state.push(pmNode);
+        return;
+      }
+      const rows = node.children ?? [];
+      const align = node.align as (CellAlign | null)[] | undefined;
+      const columns = rows[0]?.children?.length ?? 0;
+      const { table_row, table_header, table_cell } = state.schema.nodes;
+      state.openNode(type);
+      rows.forEach((row, index) => {
+        state.openNode(table_row);
+        for (let col = 0; col < columns; col++) {
+          state.openNode(index === 0 ? table_header : table_cell, { alignment: align?.[col] ?? null });
+          state.next(row.children?.[col]?.children ?? [{ type: 'paragraph', children: [] }]);
+          state.closeNode();
+        }
+        state.closeNode();
+      });
+      state.closeNode();
     },
   },
   toMarkdown: {
     match: (node) => node.type.name === 'table',
     runner: (state, node) => {
-      state.addNode('html', undefined, serializeTable(node));
+      const align = pipeTableAlignment(node);
+      if (!align) {
+        state.addNode('html', undefined, serializeTable(node));
+        return;
+      }
+      state.openNode('table', undefined, { align });
+      node.forEach(row => {
+        state.openNode('tableRow');
+        row.forEach(cell => {
+          state.openNode('tableCell');
+          const content = cell.firstChild!;
+          if (content.type.name === 'image') {
+            const { src, alt, title } = content.attrs;
+            state.addNode('image', undefined, undefined, { url: src, alt, title });
+          } else {
+            content.forEach(inline => {
+              if (inline.type.name === 'hardbreak') state.addNode('html', undefined, '<br>');
+              else state.next(inline);
+            });
+          }
+          state.closeNode();
+        });
+        state.closeNode();
+      });
+      state.closeNode();
     },
   },
 }));
@@ -278,75 +372,19 @@ export const tableRowSchema = $nodeSchema('table_row', () => ({ ...base.table_ro
 export const tableCellSchema = $nodeSchema('table_cell', () => ({ ...base.table_cell, ...neverMd }));
 export const tableHeaderSchema = $nodeSchema('table_header', () => ({ ...base.table_header, ...neverMd }));
 
-// ===== remark 变换：统一把表格 mdast 节点改成唯一类型 mica_html_table =====
-// ① `<table` 开头的 html 节点（我们自己存的）；② 粘贴/遗留的 gfm 管道表格 `table` 节点 → 渲染成 HTML 串。
-// 改成唯一类型可避开「commonmark 的 html 节点匹配任意 type==='html'」的冲突。
+// 单独标记 HTML 表格，避免被通用 HTML schema 接管。GFM 表格直接走 mdast。
 interface MdNode {
   type: string;
   value?: string;
   children?: MdNode[];
-  align?: (string | null)[];
-  url?: string;
-  alt?: string;
 }
 
 function isTableHtml(value: unknown): boolean {
   return typeof value === 'string' && /^\s*<table[\s>]/i.test(value);
 }
 
-function phrasingToHtml(nodes: MdNode[] | undefined): string {
-  if (!nodes) return '';
-  return nodes.map(phrasingNode).join('');
-}
-function phrasingNode(n: MdNode): string {
-  switch (n.type) {
-    case 'text': return escapeHtml(String(n.value ?? ''));
-    case 'strong': return `<strong>${phrasingToHtml(n.children)}</strong>`;
-    case 'emphasis': return `<em>${phrasingToHtml(n.children)}</em>`;
-    case 'delete': return `<del>${phrasingToHtml(n.children)}</del>`;
-    case 'inlineCode': return `<code>${escapeHtml(String(n.value ?? ''))}</code>`;
-    case 'break': return '<br>';
-    case 'link': return `<a href="${escapeAttr(String(n.url ?? ''))}">${phrasingToHtml(n.children)}</a>`;
-    case 'image': return `<img src="${escapeAttr(String(n.url ?? ''))}" alt="${escapeAttr(String(n.alt ?? ''))}">`;
-    default: return n.children ? phrasingToHtml(n.children) : escapeHtml(String(n.value ?? ''));
-  }
-}
-
-// gfm 管道表格 mdast → HTML 串（首行表头，列对齐取 node.align）。
-function mdastTableToHtml(table: MdNode): string {
-  const align = table.align ?? [];
-  const rows = table.children ?? [];
-  const rowsHtml = rows.map((row, ri) => {
-    const tag = ri === 0 ? 'th' : 'td';
-    const cells = row.children ?? [];
-    const cellsHtml = cells.map((cell, ci) => {
-      const al = align[ci];
-      const style = al && al !== 'left' ? ` style="text-align:${al}"` : '';
-      return `<${tag}${style}>${phrasingToHtml(cell.children)}</${tag}>`;
-    });
-    return `<tr>${cellsHtml.join('')}</tr>`;
-  });
-  return `<table class="mica-table"><tbody>${rowsHtml.join('')}</tbody></table>`;
-}
-
 function isTableHtmlNode(n: MdNode): boolean {
   return n.type === 'html' && isTableHtml(n.value);
-}
-
-// 把表格 mdast 节点统一改成块级 mica_html_table（含粘贴的 gfm `table`）。返回是否已处理为表格。
-function retypeTableNode(node: MdNode): boolean {
-  if (isTableHtmlNode(node)) {
-    node.type = 'mica_html_table';
-    node.children = undefined;
-    return true;
-  }
-  if (node.type === 'table') {
-    node.value = mdastTableToHtml(node);
-    node.type = 'mica_html_table';
-    node.children = undefined;
-    return true;
-  }
-  return false;
 }
 
 // remark 往返后，独立的 `<table>` 常被当成「行内 html」包进一个段落里（段落只能装内联，表格塞进去会让
@@ -376,8 +414,8 @@ function transformTree(node: MdNode): void {
   if (!node.children) return;
   const out: MdNode[] = [];
   for (const child of node.children) {
-    if (retypeTableNode(child)) {
-      out.push(child);
+    if (isTableHtmlNode(child)) {
+      out.push({ ...child, type: 'mica_html_table' });
       continue;
     }
     if (child.type === 'paragraph' && child.children?.some(isTableHtmlNode)) {
@@ -394,12 +432,21 @@ export const micaTableRemark = $remark('micaHtmlTable', () => () => (tree: unkno
   transformTree(tree as MdNode);
 });
 
-// 边缘单元格边框去重：按 TableMap 给「触到最右列 / 最末行」的单元格打 .mica-edge-right / .mica-edge-bottom，
-// CSS 据此去掉它们的右/下内框线，避免与表格外框叠成双线（见 editor.css）。**用 TableMap 而非 :last-child**
-// 才对合并单元格安全：cellRect.right===map.width 才是真·最右、bottom===map.height 才是真·最末，
-// 被 rowspan 盖住而「碰巧成为某行最后一个 <td>」但其实不在最右的格不会被误判（那个诡异缺线 bug 的根因）。
+// 单元格装饰统一由 TableMap 计算：
+//   1. 表格最右/最下边缘用于去掉重复边框；
+//   2. CellSelection 只画所选范围的外轮廓；全表范围复用整块描边，不叠底色/逐格内框。
+// 不用 DOM 的 :first/:last-child 判断，因为 rowspan/colspan 下 DOM 顺序不等于视觉网格边界。
 function tableEdgeDecorations(state: EditorState): DecorationSet {
-  const decos: Decoration[] = [];
+  const classesByPos = new Map<number, Set<string>>();
+  const addClass = (pos: number, className: string) => {
+    let classes = classesByPos.get(pos);
+    if (!classes) {
+      classes = new Set<string>();
+      classesByPos.set(pos, classes);
+    }
+    classes.add(className);
+  };
+
   state.doc.descendants((node, pos) => {
     if (node.type.name !== 'table') return true; // 继续下钻找表格（表格不嵌套，命中即不再进内部）
     const map = TableMap.get(node);
@@ -409,31 +456,305 @@ function tableEdgeDecorations(state: EditorState): DecorationSet {
       if (seen.has(rel)) continue;
       seen.add(rel);
       const r = map.findCell(rel);
-      const classes: string[] = [];
-      if (r.right === map.width) classes.push('mica-edge-right');
-      if (r.bottom === map.height) classes.push('mica-edge-bottom');
-      if (!classes.length) continue;
       const cellPos = tableStart + rel;
-      const cell = state.doc.nodeAt(cellPos);
-      if (cell) decos.push(Decoration.node(cellPos, cellPos + cell.nodeSize, { class: classes.join(' ') }));
+      if (r.right === map.width) addClass(cellPos, 'mica-edge-right');
+      if (r.bottom === map.height) addClass(cellPos, 'mica-edge-bottom');
     }
     return false; // 不进入表格内部
   });
+
+  const decos: Decoration[] = [];
+  for (const [pos, classes] of classesByPos) {
+    const cell = state.doc.nodeAt(pos);
+    if (cell) decos.push(Decoration.node(pos, pos + cell.nodeSize, { class: [...classes].join(' ') }));
+  }
+
   return decos.length ? DecorationSet.create(state.doc, decos) : DecorationSet.empty;
+}
+
+const tableEdgeDecorationKey = new PluginKey<DecorationSet>('mica-table-edge-decoration');
+
+function selectionTouchesTable(state: EditorState): boolean {
+  const selection = state.selection;
+  if (selection instanceof CellSelection) return true;
+  if (selection instanceof NodeSelection && selection.node.type.name === 'table') return true;
+  for (let depth = selection.$from.depth; depth > 0; depth--) {
+    if (selection.$from.node(depth).type.name === 'table') return true;
+  }
+  return false;
+}
+
+function tableDecorations(state: EditorState): DecorationSet {
+  const edges = tableEdgeDecorationKey.getState(state) ?? DecorationSet.empty;
+  const selection = state.selection;
+  if (!(selection instanceof CellSelection)) return edges;
+  const table = selection.$anchorCell.node(-1);
+  const start = selection.$anchorCell.start(-1);
+  const map = TableMap.get(table);
+  const rect = map.rectBetween(selection.$anchorCell.pos - start, selection.$headCell.pos - start);
+  if (rect.left !== 0 || rect.top !== 0 || rect.right !== map.width || rect.bottom !== map.height) return edges;
+  // 完整单元格范围直接复用块范围的 DOM 装饰，几何和外扩距离完全一致。
+  return DecorationSet.create(state.doc, [
+    ...edges.find(),
+    Decoration.node(start - 1, start - 1 + table.nodeSize, { class: 'mica-document-selected-block' }),
+  ]);
+}
+
+
+// 使用独立矩形而不是拼接单元格边框；跨行格只参与网格定位，不扩张选区。
+function tableSelectionView(view: ProseEditorView) {
+  const outline = document.createElement('div');
+  outline.className = 'mica-cell-selection-outline';
+  // 单元格 DOMRect 已是缩放后的视口坐标；选框须挂在 body zoom 外，避免二次缩放。
+  view.dom.ownerDocument.documentElement.append(outline);
+  let frame = 0;
+  let dragFrame = 0;
+  let dragTable: HTMLElement | null = null;
+  let pointer: MouseEvent | null = null;
+  const draw = () => {
+    frame = 0;
+    outline.hidden = true;
+    const sel = view.state.selection;
+    if (!(sel instanceof CellSelection)) return;
+    const start = sel.$anchorCell.start(-1);
+    const table = sel.$anchorCell.node(-1);
+    const map = TableMap.get(table);
+    const range = map.rectBetween(sel.$anchorCell.pos - start, sel.$headCell.pos - start);
+    if (range.left === 0 && range.top === 0 && range.right === map.width && range.bottom === map.height) return;
+    const wrapper = view.nodeDOM(start - 1) as HTMLElement | null;
+    const dom = wrapper?.querySelector('table');
+    if (!dom || !wrapper || !dom.getClientRects().length) return;
+    const rows = Array.from(dom.rows);
+    const bounds = dom.getBoundingClientRect();
+    const xs = new Map<number, number>();
+    for (const rel of new Set(map.map)) {
+      const cell = view.nodeDOM(start + rel) as HTMLElement | null;
+      if (!cell) continue;
+      const r = map.findCell(rel), box = cell.getBoundingClientRect();
+      xs.set(r.left, box.left); xs.set(r.right, box.right);
+    }
+    // 被完全跨越的网格线没有可见单元格边缘时，按跨列格内的网格比例定位。
+    const xAt = (col: number) => {
+      if (xs.has(col)) return xs.get(col)!;
+      const keys = [...xs.keys()].sort((a, b) => a - b);
+      const left = keys.filter(k => k < col).pop() ?? 0;
+      const right = keys.find(k => k > col) ?? map.width;
+      return (xs.get(left) ?? bounds.left) + ((xs.get(right) ?? bounds.right) - (xs.get(left) ?? bounds.left)) * (col - left) / (right - left);
+    };
+    const top = rows[range.top]?.getBoundingClientRect().top ?? bounds.top;
+    const bottom = range.bottom < rows.length ? rows[range.bottom].getBoundingClientRect().top : bounds.bottom;
+    const left = xAt(range.left), right = xAt(range.right);
+    const clip = wrapper.getBoundingClientRect();
+    Object.assign(outline.style, {
+      left: `${left}px`, top: `${top}px`, width: `${right - left}px`, height: `${bottom - top}px`,
+      clipPath: `inset(0 ${Math.max(0, right - clip.right)}px 0 ${Math.max(0, clip.left - left)}px)`,
+    });
+    outline.hidden = false;
+  };
+  const schedule = () => { if (!frame) frame = requestAnimationFrame(draw); };
+  const stop = () => { cancelAnimationFrame(dragFrame); dragFrame = 0; dragTable = null; pointer = null; };
+  const tick = () => {
+    dragFrame = 0;
+    if (!dragTable || !pointer) return;
+    const sel = view.state.selection;
+    if (sel instanceof CellSelection) {
+      const box = dragTable.getBoundingClientRect();
+      const edge = 28;
+      const speed = pointer.clientX > box.right - edge ? Math.min(18, (pointer.clientX - box.right + edge) / 2)
+        : pointer.clientX < box.left + edge ? -Math.min(18, (box.left + edge - pointer.clientX) / 2) : 0;
+      if (speed) {
+        dragTable.scrollLeft += speed;
+        const el = document.elementFromPoint(Math.max(box.left + 2, Math.min(box.right - 2, pointer.clientX)), pointer.clientY)?.closest('td,th');
+        if (el && dragTable.contains(el)) {
+          const $pos = view.state.doc.resolve(view.posAtDOM(el, 0));
+          for (let d = $pos.depth; d > 0; d--) {
+            if (['cell', 'header_cell'].includes($pos.node(d).type.spec.tableRole ?? '')) {
+              const next = CellSelection.create(view.state.doc, sel.$anchorCell.pos, $pos.before(d));
+              if (!next.eq(sel)) view.dispatch(view.state.tr.setSelection(next));
+              break;
+            }
+          }
+        }
+        schedule();
+      }
+    }
+    dragFrame = requestAnimationFrame(tick);
+  };
+  const down = (e: MouseEvent) => {
+    if (e.button !== 0) return;
+    stop();
+    dragTable = (e.target as Element).closest<HTMLElement>('.mica-table-scroll');
+    if (dragTable) { pointer = e; dragFrame = requestAnimationFrame(tick); }
+  };
+  const move = (e: MouseEvent) => { if (!(e.buttons & 1)) stop(); else pointer = e; };
+  window.addEventListener('mousedown', down, true);
+  window.addEventListener('mousemove', move, true);
+  window.addEventListener('mouseup', stop, true);
+  window.addEventListener('blur', stop);
+  window.addEventListener('scroll', schedule, true);
+  window.addEventListener('resize', schedule);
+  window.addEventListener('mica:block-boundary-layout', schedule);
+  const resize = new ResizeObserver(schedule); resize.observe(view.dom);
+  schedule();
+  return { update: schedule, destroy() {
+    stop(); cancelAnimationFrame(frame); resize.disconnect(); outline.remove();
+    window.removeEventListener('mousedown', down, true); window.removeEventListener('mousemove', move, true);
+    window.removeEventListener('mouseup', stop, true); window.removeEventListener('blur', stop);
+    window.removeEventListener('scroll', schedule, true); window.removeEventListener('resize', schedule);
+    window.removeEventListener('mica:block-boundary-layout', schedule);
+  } };
+}
+
+// 合并后没有任何单元格起止的网格线已失去语义，压缩真实结构而非隐藏计数。
+function mergeAndCompact(state: EditorState, dispatch: ProseEditorView['dispatch']) {
+  return mergeCells(state, tr => {
+    const found = findTable(tr.selection.$from);
+    if (!found) { dispatch(tr); return; }
+    const table = found.node, map = TableMap.get(table);
+    const cells = [...new Set(map.map)].map(pos => ({ pos, rect: map.findCell(pos), node: table.nodeAt(pos)! }));
+    const ys = [...new Set([0, map.height, ...cells.flatMap(c => [c.rect.top, c.rect.bottom])])].sort((a,b) => a-b);
+    const xs = [...new Set([0, map.width, ...cells.flatMap(c => [c.rect.left, c.rect.right])])].sort((a,b) => a-b);
+    if (ys.length === map.height + 1 && xs.length === map.width + 1) { dispatch(tr); return; }
+    const rows: ProseNode[] = [];
+    for (const y of ys.slice(0, -1)) {
+      const content = cells.filter(c => c.rect.top === y).sort((a,b) => a.rect.left - b.rect.left).map(c => {
+        const colwidth = c.node.attrs.colwidth as number[] | null;
+        const widths = xs.filter(x => x >= c.rect.left && x < c.rect.right).map(x => {
+          const end = xs[xs.indexOf(x) + 1];
+          return colwidth?.slice(x - c.rect.left, end - c.rect.left).reduce((a,b) => a+b, 0) ?? 0;
+        });
+        return c.node.type.create({ ...c.node.attrs,
+          rowspan: ys.indexOf(c.rect.bottom) - ys.indexOf(c.rect.top),
+          colspan: xs.indexOf(c.rect.right) - xs.indexOf(c.rect.left), colwidth: colwidth ? widths : null,
+        }, c.node.content, c.node.marks);
+      });
+      rows.push(table.child(y).type.create(table.child(y).attrs, content));
+    }
+    const compact = table.type.create(table.attrs, rows, table.marks);
+    const anchor = tr.selection instanceof CellSelection
+      ? map.findCell(tr.selection.$anchorCell.pos - found.pos - 1) : null;
+    tr.replaceWith(found.pos, found.pos + table.nodeSize, compact);
+    if (anchor) {
+      const compactMap = TableMap.get(compact);
+      const rel = compactMap.map[ys.indexOf(anchor.top) * compactMap.width + xs.indexOf(anchor.left)];
+      tr.setSelection(CellSelection.create(tr.doc, found.pos + 1 + rel));
+    } else tr.setSelection(Selection.near(tr.doc.resolve(found.pos + 2)));
+    dispatch(tr);
+  });
+}
+
+export function createPipeTableOnEnter(view: ProseEditorView): boolean {
+  const { state } = view; const { $from, empty } = state.selection;
+  if (!empty || $from.parent.type.name !== 'paragraph' || $from.parentOffset !== $from.parent.content.size || isInTable(state)) return false;
+  const text = $from.parent.textContent.trim();
+  if (!/^\|.*\|$/.test(text)) return false;
+  const values = text.slice(1, -1).split(/(?<!\\)\|/).map(value => value.trim().replace(/\\\|/g, '|'));
+  if (!values.length) return false;
+  const { schema } = state;
+  const row = schema.nodes.table_row.create(null, values.map(value => schema.nodes.table_header.create(null,
+    schema.nodes.paragraph.create(null, value ? schema.text(value) : null))));
+  const body = schema.nodes.table_row.create(null, values.map(() => schema.nodes.table_cell.createAndFill()!));
+  const table = schema.nodes.table.create(null, [row, body]);
+  const pos = $from.before();
+  const tr = state.tr.replaceWith(pos, $from.after(), table);
+  tr.setSelection(Selection.near(tr.doc.resolve(pos + 1 + row.nodeSize + 2)));
+  view.dispatch(tr.scrollIntoView()); return true;
+}
+
+// 空格没有文字可拖选；超过拖动阈值后直接选择该格，并可继续扩展到同表其他格。
+// 只接管空段落单元格，不改变有内容单元格的文字拖选或修饰键手势。
+function emptyCellDragView(view: ProseEditorView) {
+  let cancelDrag = () => {};
+  const cellAt = (element: Element | null) => {
+    const dom = element?.closest('td, th');
+    if (!dom || !view.dom.contains(dom)) return null;
+    const $pos = view.state.doc.resolve(view.posAtDOM(dom, 0));
+    for (let d = $pos.depth; d > 0; d--) {
+      const node = $pos.node(d);
+      if (node.type.spec.tableRole === 'cell' || node.type.spec.tableRole === 'header_cell') {
+        return { pos: $pos.before(d), node, table: dom.closest('table') };
+      }
+    }
+    return null;
+  };
+  const onDown = (down: MouseEvent) => {
+    if (!view.editable || down.button !== 0 || down.shiftKey || down.ctrlKey || down.metaKey || down.altKey) return;
+    const anchor = cellAt(down.target instanceof Element ? down.target : null);
+    if (!anchor || anchor.node.childCount !== 1 || anchor.node.firstChild?.type.name !== 'paragraph' ||
+      anchor.node.firstChild.content.size !== 0) return;
+    cancelDrag();
+    const doc = view.state.doc;
+    let dragging = false;
+    down.preventDefault();
+    down.stopImmediatePropagation();
+    view.dispatch(view.state.tr.setSelection(Selection.near(doc.resolve(anchor.pos + 1))));
+    view.focus();
+    const move = (event: MouseEvent) => {
+      if (!view.dom.isConnected || view.state.doc !== doc) { cancelDrag(); return; }
+      if (!dragging && Math.hypot(event.clientX - down.clientX, event.clientY - down.clientY) < 4) return;
+      const head = cellAt(document.elementFromPoint(event.clientX, event.clientY));
+      if (!head || head.table !== anchor.table) return;
+      dragging = true;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const selection = CellSelection.create(doc, anchor.pos, head.pos);
+      if (!selection.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(selection));
+    };
+    const onMove = (event: MouseEvent) => {
+      if (!(event.buttons & 1)) { cancelDrag(); return; }
+      move(event);
+    };
+    const onUp = (event: MouseEvent) => { move(event); cancelDrag(); };
+    cancelDrag = () => {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', onUp, true);
+      window.removeEventListener('blur', cancelDrag);
+      cancelDrag = () => {};
+    };
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', onUp, true);
+    window.addEventListener('blur', cancelDrag);
+  };
+  view.dom.addEventListener('mousedown', onDown, true);
+  return { destroy() { cancelDrag(); view.dom.removeEventListener('mousedown', onDown, true); } };
 }
 
 // ===== prose 插件：cell-selection / 良构维护 + Tab 单元格导航 =====
 export const tableProsePlugins = [
-  $prose(() => tableEditing()),
+  $prose(() => new Plugin({ view: tableSelectionView })),
+  $prose(() => new Plugin({ view: emptyCellDragView })),
+  // 保留整表 NodeSelection 的块级语义，不让 tableEditing 自动转换为 CellSelection。
+  // 单元格拖选继续使用 CellSelection；两者仅统一外框效果。
+  $prose(() => tableEditing({ allowTableNodeSelection: true })),
   $prose(() => keymap({ Tab: goToNextCell(1), 'Shift-Tab': goToNextCell(-1) })),
-  // 边缘格去重边框（合并安全），见上 tableEdgeDecorations。
-  $prose(() => new Plugin({ props: { decorations: (state) => tableEdgeDecorations(state) } })),
+  // 表格边缘去重 + CellSelection 外轮廓（均按 TableMap 计算，合并单元格安全）。
+  $prose(() => new Plugin({
+    key: tableEdgeDecorationKey,
+    state: {
+      init: (_config, state) => tableEdgeDecorations(state),
+      apply: (tr, decorations, oldState, newState) => {
+        if (!tr.docChanged) return decorations;
+        // 普通正文输入只平移已有表格边缘，不再逐键遍历全文中的所有表格。
+        // 真正处于表格中的编辑、整表选择以及粘贴/拖放仍立即重建。
+        const rebuild = selectionTouchesTable(oldState) || selectionTouchesTable(newState) ||
+          tr.getMeta('uiEvent') === 'paste' || tr.getMeta('uiEvent') === 'drop';
+        return rebuild ? tableEdgeDecorations(newState) : decorations.map(tr.mapping, tr.doc);
+      },
+    },
+    props: { decorations: (state) => tableDecorations(state) },
+  })),
   // 表头覆盖维护：任意改文档（合并/插入/粘贴）后，自动把「被表头 rowspan 盖住」的行提升为表头。
   // 无改动时返回 null → 不会自我循环（提升后下一轮已满足不变式）。载入已有表格由 createEditor 兜底跑一次。
   $prose(() =>
     new Plugin({
-      appendTransaction: (trs, _old, newState) =>
-        trs.some((t) => t.docChanged) ? enforceHeaderCoverage(newState) : null,
+      appendTransaction: (trs, oldState, newState) => {
+        if (!trs.some((t) => t.docChanged)) return null;
+        // 表头覆盖规则只可能因表格内部编辑或粘贴/拖放而改变。正文逐键输入时
+        // 全文扫描所有表格既没有意义，也是长文档中文输入卡顿的一处确定来源。
+        const relevant = selectionTouchesTable(oldState) || selectionTouchesTable(newState) ||
+          trs.some((t) => t.getMeta('uiEvent') === 'paste' || t.getMeta('uiEvent') === 'drop');
+        return relevant ? enforceHeaderCoverage(newState) : null;
+      },
     }),
   ),
 ];
@@ -854,10 +1175,8 @@ function toggleHeaderRow(view: ProseEditorView) {
 function copyTable(view: ProseEditorView) {
   const found = findTable(view.state.selection.$from);
   if (!found) return;
-  view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, found.pos)));
-  view.focus();
-  try { view.root.ownerDocument?.execCommand?.('copy') ?? document.execCommand('copy'); }
-  catch { document.execCommand('copy'); }
+  const copied = view.serializeForClipboard(view.state.doc.slice(found.pos, found.pos + found.node.nodeSize));
+  void writeEditorClipboard(copied.text, copied.dom.outerHTML).catch((error) => console.warn('Copy table failed:', error));
 }
 
 // ===== Ctrl+A 渐进选择（对标 Typora：单元格 → 整表 → 整文档）=====
@@ -887,11 +1206,19 @@ export function tableSelectAll(view: ProseEditorView): boolean {
   if (d < 0) return false;
   const cellStart = $from.start(d);
   const cellEnd = $from.end(d);
-  if (sel.from <= cellStart && sel.to >= cellEnd) {
+  // cellStart/end 位于 block+ 容器，不是合法 TextSelection 端点。
+  // 从两端向内查找真实文本位置，兼容空段落、多个段落以及列表。
+  const first = Selection.findFrom(state.doc.resolve(cellStart), 1, true);
+  const last = Selection.findFrom(state.doc.resolve(cellEnd), -1, true);
+  if (!first || !last || first.from >= cellEnd || last.to <= cellStart) {
+    selectWholeTable();
+    return true;
+  }
+  if (sel.from <= first.from && sel.to >= last.to) {
     selectWholeTable(); // 已全选该格 → 升到整表
     return true;
   }
-  view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, cellStart, cellEnd)));
+  view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, first.from, last.to)));
   return true;
 }
 
@@ -918,7 +1245,7 @@ export function runTableOp(view: ProseEditorView, op: string, value?: string | n
     case 'deleteRow': cmd(deleteRow); break;
     case 'deleteCol': cmd(deleteColumn); break;
     case 'deleteTable': cmd(deleteTable); break;
-    case 'mergeCells': cmd(mergeCells); break; // 合并后被表头盖住的行由 headerCoveragePlugin 自动提升
+    case 'mergeCells': cmd(mergeAndCompact); break; // 合并后被表头盖住的行由 headerCoveragePlugin 自动提升
     case 'splitCell': cmd(splitCell); break;
     case 'alignLeft': setColumnAlign(view, 'left'); break;
     case 'alignCenter': setColumnAlign(view, 'center'); break;
@@ -973,11 +1300,9 @@ export function runTableOp(view: ProseEditorView, op: string, value?: string | n
   view.focus();
 }
 
-// ===== 表格边界的键盘交互（对标 Typora）=====
-// 表格是块级节点（单元格内含可编辑内容，无法像图片那样做成行内 atom）。PM 默认在「表格相邻处」的退格/Del/Enter
-// 会选中整表、卡住、或删不掉空行。这里把四种边界场景显式接管，全部由 createEditor 的 handleKeyDown 先于默认调用。
-// 返回 true = 已处理、阻止默认。互斥靠 isInTable：表内 → backspaceInCellToPrev / exitTableOnEnter；表外 →
-// backspaceIntoTableEnd / deleteEmptyParagraphBeforeTable。
+// ===== 表格内部的键盘交互（对标 Typora）=====
+// 表格外侧的 Enter / Backspace / Delete 已统一交给 core/blockBoundary；这里只保留单元格内部的换格与退出。
+// 返回 true = 已处理、阻止默认。
 
 // 从 $pos 向上找「单元格」所在深度（td/th）。找不到返回 -1。
 function cellDepthOf($pos: ResolvedPos): number {
@@ -988,56 +1313,8 @@ function cellDepthOf($pos: ResolvedPos): number {
   return -1;
 }
 
-// Bug 1：光标在「表格正下方」某块的行首按退格 → 进入表格最后一个单元格末尾（而非 PM 默认的选中整表）。
-// 当前块若是空段落则顺带删掉（= 删空行，对标 Typora「正常删除」）；非空则只移光标进表、保留文字。
-export function backspaceIntoTableEnd(view: ProseEditorView): boolean {
-  const { state } = view;
-  if (isInTable(state)) return false; // 表内归 backspaceInCellToPrev
-  const sel = state.selection;
-  if (!sel.empty) return false;
-  const $from = sel.$from;
-  if ($from.parentOffset !== 0) return false; // 须在某块行首
-  const boundary = $from.before();
-  const prev = state.doc.resolve(boundary).nodeBefore;
-  if (!prev || prev.type.name !== 'table') return false;
-  const tablePos = boundary - prev.nodeSize;
-  const map = TableMap.get(prev);
-  const lastRel = map.map[map.width * map.height - 1]; // 右下角网格 → 覆盖它的单元格 rel
-  const lastCellPos = tablePos + 1 + lastRel;
-  const lastCell = state.doc.nodeAt(lastCellPos);
-  if (!lastCell) return false;
-  let tr = state.tr;
-  // 空段落顺带删除（表格在删除点之前，tablePos / lastCellPos 不受影响）
-  if ($from.parent.type.name === 'paragraph' && $from.parent.content.size === 0) {
-    tr = tr.delete(boundary, $from.after());
-  }
-  const end = lastCellPos + lastCell.nodeSize - 1; // 末单元格内容末尾
-  tr = tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
-  view.dispatch(tr.scrollIntoView());
-  return true;
-}
-
-// Bug 4：表格前只有一行空段落、且该空段落是文档首块（前面无块可合并）时，PM 默认退格无反应。
-// 这里删掉该空段落 → 表格上移成首块，光标落进表格第一个单元格。（有前块时交回默认：默认能正常合并删空行。）
-export function deleteEmptyParagraphBeforeTable(view: ProseEditorView): boolean {
-  const { state } = view;
-  if (isInTable(state)) return false;
-  const sel = state.selection;
-  if (!sel.empty) return false;
-  const $from = sel.$from;
-  if ($from.parent.type.name !== 'paragraph' || $from.parent.content.size !== 0) return false; // 须空段落
-  const boundary = $from.before();
-  if (state.doc.resolve(boundary).nodeBefore) return false; // 有前块 → 默认能合并删空行，交回默认
-  const next = state.doc.resolve($from.after()).nodeAfter;
-  if (!next || next.type.name !== 'table') return false;    // 下一块须是表
-  let tr = state.tr.delete(boundary, $from.after());        // 删空段落 → 表上移
-  tr = tr.setSelection(Selection.near(tr.doc.resolve(boundary + 1), 1)); // 光标进表第一个单元格
-  view.dispatch(tr.scrollIntoView());
-  return true;
-}
-
-// Bug 2：在表格内任意单元格、任意位置按 **Shift+Enter** → 直接跳出表格，光标落到表格下方第一行（对标用户要求）。
-// Enter 不拦截 → 单元格内一律正常加段落。表格下方若紧跟一个空段落则复用它（避免反复 Shift+Enter 堆空行），否则
+// 表格内任意单元格、任意位置按 Ctrl+Enter → 直接跳出表格，光标落到表格下方第一行。
+// 普通 Enter 由统一输入路由插入单元格内硬换行。表格下方若紧跟一个空段落则复用它，否则
 // 在表格后新建空段落；都让光标落到那行行首，可立即输入。
 export function exitTableBelow(view: ProseEditorView): boolean {
   const { state } = view;
@@ -1059,9 +1336,33 @@ export function exitTableBelow(view: ProseEditorView): boolean {
   return true;
 }
 
+/** Shift+Enter：在当前表格行下增加一行，保持表格编辑上下文。 */
+export function addTableRowBelow(view: ProseEditorView): boolean {
+  if (!isInTable(view.state)) return false;
+  return addRowAfter(view.state, view.dispatch);
+}
+
+/**
+ * Tab / Shift+Tab：逐格导航；末格 Tab 自动加行，首格 Shift+Tab 回到表格前边缘。
+ * 统一在最高优先级输入路由处理，避免最后一格落回浏览器焦点导航。
+ */
+export function handleTableTab(view: ProseEditorView, shift: boolean): boolean {
+  if (!isInTable(view.state)) return false;
+  if (goToNextCell(shift ? -1 : 1)(view.state, view.dispatch)) return true;
+
+  const table = findTable(view.state.selection.$from);
+  if (!table) return true;
+  if (shift) return setBlockEdgeSelection(view, table.pos, -1);
+
+  if (!addRowAfter(view.state, view.dispatch)) return true;
+  // dispatch 同步更新 view.state；从原末格继续前进即落到新行首格。
+  goToNextCell(1)(view.state, view.dispatch);
+  return true;
+}
+
 // Bug 5：光标在某单元格「内容最前」（第一个块的行首）按退格 → 跳到上一个单元格末尾（不删行、不合并、不删单元格），
 // 对标 Typora「逐格往前跳、只删内容不删空行」。当前单元格是某行第一格时，上一个单元格 = 上一行最后一格（自然覆盖
-// 「删完一行内容跳上一行末格」）。表格第一个单元格（左上角）则跳到表格前（表格是首块时吞掉按键、避免默认选中整表）。
+// 「删完一行内容跳上一行末格」）。表格第一个单元格（左上角）则跳到表格左侧的统一竖光标。
 export function backspaceInCellToPrev(view: ProseEditorView): boolean {
   const { state } = view;
   if (!isInTable(state)) return false;
@@ -1077,10 +1378,12 @@ export function backspaceInCellToPrev(view: ProseEditorView): boolean {
   const curIdx = rect.top * map.width + rect.left; // 当前单元格左上格的线性索引
   const tablePos = rect.tableStart - 1;
   if (curIdx === 0) {
-    // 左上角单元格 → 跳到表格前（有前块落其末尾）；表格是首块则吞掉按键，避免默认选中整表
-    if (tablePos <= 0) return true;
-    view.dispatch(state.tr.setSelection(Selection.near(state.doc.resolve(tablePos), -1)).scrollIntoView());
-    return true;
+    const table = state.doc.nodeAt(tablePos);
+    if (table?.type.name === 'table' && !table.textContent) {
+      return requestBoundaryBlockDelete(view, tablePos, -1);
+    }
+    // 左上角单元格 → 表格左侧竖光标；文首也是真实可停位置，不再静默吞键。
+    return setBlockEdgeSelection(view, tablePos, -1, false);
   }
   const prevCellPos = rect.tableStart + map.map[curIdx - 1]; // 上一个网格格所属单元格
   const prevCell = state.doc.nodeAt(prevCellPos);

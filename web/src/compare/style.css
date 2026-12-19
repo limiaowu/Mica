@@ -1,0 +1,54 @@
+/* 两栏共享一个滚动区，相同行由 MergeView 对齐；字体等高，差异不依赖颜色单独表达。 */
+:root { font-family: 'Segoe UI', sans-serif; color: #202020; background: #fafafa; --added: #e2f2e7; --removed: #fae4e3; --modified: #fff0d0; }
+body { margin: 0; }
+body.dark { color: #ededed; background: #202020; color-scheme: dark; --added: #233d30; --removed: #482d30; --modified: #453b24; }
+#compare, .cm-mergeView { height: 100vh; }
+.cm-mergeView { overflow: auto; }
+.cm-mergeViewEditors { min-height: 100%; column-gap: 24px; }
+#compare { position: relative; overflow: hidden; }
+.mica-connectors { position: absolute; top: 0; left: calc(50% - 12px); width: 24px; height: 100%; pointer-events: none; }
+.mica-connectors .added { fill: var(--added); stroke: #32835466; }
+.mica-connectors .removed { fill: var(--removed); stroke: #b84a5066; }
+.mica-connectors .modified { fill: var(--modified); stroke: #b8882266; }
+.cm-editor { background: transparent; }
+.cm-scroller { font-family: Consolas, 'Microsoft YaHei UI', monospace; font-size: 14px; line-height: 1.65; }
+.cm-gutters { background: #f3f3f3; color: #666; border-right: 1px solid #ddd; }
+.dark .cm-gutters { background: #292929; color: #aaa; border-color: #444; }
+.cm-merge-a .cm-changedLine { background: #fde9e7; }
+.cm-merge-b .cm-changedLine { background: #e1f3e4; }
+.dark .cm-merge-a .cm-changedLine { background: #472a2a; }
+.dark .cm-merge-b .cm-changedLine { background: #243e2c; }
+.cm-merge-a .cm-changedText { background: #f5b8b2 !important; text-decoration: underline dotted; }
+.cm-merge-b .cm-changedText { background: #b3dfbd !important; text-decoration: underline; }
+.dark .cm-merge-a .cm-changedText { background: #7a3b3b !important; }
+.dark .cm-merge-b .cm-changedText { background: #326543 !important; }
+.cm-merge-gap { border-inline: 1px solid #8884; }
+.cm-content { padding-block: 12px; }
+.cm-focused { outline: none !important; }
+/* 差异块底色区分增、删、改；字符范围保留更强的强调色。 */
+.cm-editor .mica-diff-added { background: var(--added) !important; box-shadow: inset 3px 0 #328354; }
+.cm-editor .mica-diff-removed { background: var(--removed) !important; box-shadow: inset 3px 0 #b84a50; }
+.cm-editor .mica-diff-modified { background: var(--modified) !important; box-shadow: inset 3px 0 #b88822; }
+.cm-mergeSpacer { background: repeating-linear-gradient(135deg, transparent, transparent 5px, #8881 5px, #8881 6px); }
+.cm-collapsedLines { cursor: pointer; font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif; color: #606060; background: #8881; border-block: 1px solid #8882; padding: 5px 10px; }
+.dark .cm-collapsedLines { color: #c0c0c0; }
+
+.cm-mergeViewEditor { border: 1px solid #8883; border-radius: 6px; min-width: 0; }
+
+/* 正文复用源码模式；双栏只覆盖页边距和行号位置。 */
+:root { --mica-accent: #0067c0; --mica-fg: #202020; --mica-fg-muted: #666; --mica-font-body: 'Segoe UI Variable', system-ui, sans-serif; --mica-font-mono: Consolas, monospace; --mica-font-size: 15px; --cm-string: #0a3069; --cm-comment: #6e7781; }
+body.dark { --mica-accent: #60cdff; --mica-fg: #ededed; --mica-fg-muted: #aaa; --cm-string: #98c379; --cm-comment: #7f848e; }
+#compare .cm-scroller { font-family: var(--mica-font-body); font-size: var(--mica-font-size); line-height: 1.7; }
+#compare .cm-content { margin-inline: 0; padding: 12px 16px; min-height: 0; }
+#compare .cm-merge-a .cm-gutters { order: 2; left: auto; right: 0; border-left: 1px solid #8883; border-right: 0; }
+#compare .cm-gutters { background: transparent; position: sticky; z-index: 2; }
+#compare .cm-gutterElement { padding: 0 8px; min-width: 28px; }
+#compare .cm-changedText { text-decoration: none; }
+.mica-connectors { z-index: 1; }
+.mica-connectors path { vector-effect: non-scaling-stroke; stroke-width: 1; }
+
+/* 解除 scroller 的独立层叠上下文，让真实行号位于连接填色之上。 */
+#compare .cm-scroller { z-index: auto; }
+#compare .cm-content { padding-inline: 0; }
+#compare .cm-line { padding-inline: 16px; }
+#compare .cm-gutters { z-index: 2; }

@@ -1,0 +1,42 @@
+/* 导出使用普通文档流；打印时让浏览器分页，不沿用演示页的固定画布。 */
+html, body { height: auto; overflow: visible; background: white; color: #202020; }
+body { margin: 0; }
+#document.editor { display: block; box-sizing: border-box; width: 794px; max-width: 100%; padding: 48px; margin: auto; min-height: 0; }
+#document img { max-width: 100%; }
+#document .mica-image-wrap { display: inline-block; max-width: 100%; vertical-align: middle; }
+#document > .mica-image-wrap { display: block; margin: 1em auto; }
+#document > .mica-image-wrap[data-align="left"] { margin-left: 0; }
+#document > .mica-image-wrap[data-align="right"] { margin-right: 0; }
+#document .mica-gallery-row { display: flex; gap: 8px; margin: 8px 0; }
+#document .mica-gallery-row .mica-image-wrap { flex-basis: 0; min-width: 0; }
+#document .mica-gallery-row img { width: 100%; }
+#document pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; }
+#document pre code { white-space: pre-wrap; }
+#document .presentation-code-line { display: block; min-height: 1.5em; }
+#document .presentation-code-header { padding: 6px 12px; color: #666; font-size: 12px; }
+#document .presentation-math { margin: 1em 0; text-align: center; }
+#document table { max-width: 100%; border-collapse: collapse; border: 1px solid #606060; }
+#document table th, #document table td { border: 1px solid #606060; padding: 8px 10px; overflow-wrap: anywhere; }
+#document .mica-table-scroll { overflow: visible; max-width: 100%; }
+#document .mica-html-block { display: flow-root; box-sizing: border-box; max-width: 100%; overflow: visible; }
+#document .mica-html-block > * { box-sizing: border-box; max-width: 100%; }
+#document p:empty { min-height: 1.7em; }
+#document details { display: block; }
+.presentation-token-keyword { color: #8b239d; }
+.presentation-token-string { color: #a31515; }
+.presentation-token-comment { color: #39823c; }
+.presentation-token-number { color: #176b63; }
+.presentation-token-type, .presentation-token-function { color: #245fa3; }
+@page { size: A4; margin: 16mm; }
+@media print {
+  #document.editor { width: auto; max-width: none; margin: 0; padding: 0; }
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+  img, .mica-image-wrap, .presentation-math, tr { break-inside: avoid; }
+  p { orphans: 2; widows: 2; }
+  * { print-color-adjust: exact; }
+}
+
+/* 静态导出没有编辑器的 .milkdown 祖先，任务项显式绘制勾选标记。 */
+#document li[data-item-type="task"] { list-style: none; position: relative; }
+#document li[data-item-type="task"]::before { content: "☐"; position: absolute; left: -1.4em; top: 0; font-family: "Segoe UI Symbol", sans-serif; }
+#document li[data-item-type="task"][data-checked="true"]::before { content: "☑"; }

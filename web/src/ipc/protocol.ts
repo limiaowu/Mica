@@ -26,6 +26,8 @@ export type IpcMessage = IpcRequest | IpcResponse | IpcNotification;
 export interface EditorLoadParams {
   relPath: string;
   body: string;
+  session?: string;
+  paused?: boolean;
 }
 
 export interface ThemeUpdateParams {

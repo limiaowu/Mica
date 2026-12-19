@@ -80,7 +80,7 @@ public sealed partial class MaintenancePage : UserControl
         var reports = new List<NotebookImageReport>();
         foreach (var nb in notebooks)
         {
-            LoadingText.Text = $"正在扫描「{nb.Name}」…";
+            LoadingText.Text = $"正在扫描「{nb.Name}」";
             var report = await Task.Run(() => _maint.ScanNotebook(nb.Path, nb.Name));
             if (token != _scanToken) return; // 期间又发起了新扫描 → 丢弃本次
             reports.Add(report);

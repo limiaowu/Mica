@@ -75,6 +75,7 @@ public sealed partial class MainWindow
     // dry-run 预览 → 确认 → 模态进度（阻断编辑）→ 迁移 → 重载打开的标签 → 重扫。
     private async void OnMigrateRequested(NotebookImageReport report)
     {
+        if (!await FlushActiveEditorBeforePathChangeAsync(report.Root, isDir: true)) return;
         var mode = _settings.ImageStorageMode;
         if (!FileService.IsFileStorageMode(mode))
         {
@@ -101,7 +102,7 @@ public sealed partial class MainWindow
         if (!ok) return;
 
         var bar = new ProgressBar { Minimum = 0, Maximum = 1, Width = 320, IsIndeterminate = true };
-        var status = new TextBlock { Text = "正在迁移图片，请勿关闭…", FontSize = 12, Margin = new Thickness(0, 8, 0, 0) };
+        var status = new TextBlock { Text = "正在迁移图片，请勿关闭", FontSize = 12, Margin = new Thickness(0, 8, 0, 0) };
         var panel = new StackPanel { Spacing = 4 };
         panel.Children.Add(bar);
         panel.Children.Add(status);
@@ -123,7 +124,7 @@ public sealed partial class MainWindow
         }
 
         // 当前打开的标签若属于本笔记本，重载让 web 按新 src 重渲染（非活动标签切回时本就重读盘）。
-        if (EditorTabs.SelectedItem is TabViewItem { Tag: string tok } && IsPathUnder(report.Root, tok))
+        foreach (var tok in OpenDocumentPaths().Where(p => IsPathUnder(report.Root, p)).ToArray())
             await ReloadOpenTabAsync(tok);
 
         // 迁移在 watcher 抑制下进行，且新增/删除的是可见文件（assets/.assets 夹、源图）→ 若迁的是活动笔记本，刷新树。
@@ -148,6 +149,7 @@ public sealed partial class MainWindow
     {
         var (noteAbs, fullMatch, kindLabel) = t;
         if (string.IsNullOrEmpty(noteAbs) || string.IsNullOrEmpty(fullMatch) || !File.Exists(noteAbs)) return;
+        if (!await FlushActiveEditorBeforePathChangeAsync(noteAbs, isDir: false)) return;
 
         var isBroken = kindLabel == "断链";
         var title = isBroken ? "清理断链引用" : $"清理{kindLabel}";
@@ -176,6 +178,7 @@ public sealed partial class MainWindow
     private async void OnCleanAllIssuesRequested(NotebookImageReport report)
     {
         if (report.Issues.Count == 0) return;
+        if (!await FlushActiveEditorBeforePathChangeAsync(report.Root, isDir: true)) return;
 
         var ok = await ConfirmAsync(
             "清理全部 Markdown 问题",
@@ -210,16 +213,18 @@ public sealed partial class MainWindow
     // 若某绝对路径正是当前激活标签，重新读盘推给编辑器（非激活标签切回时本就重读，无需处理）。
     private async Task ReloadOpenTabAsync(string noteAbs)
     {
-        if (EditorTabs.SelectedItem is TabViewItem tab && tab.Tag is string p
-            && string.Equals(Path.GetFullPath(p), Path.GetFullPath(noteAbs), StringComparison.OrdinalIgnoreCase))
+        await _documentLoadGate.WaitAsync();
+        try
         {
-            try
+            await DocumentSessions.ForgetAsync(noteAbs, discardRecovery: true);
+            if (EditorTabs.SelectedItem is TabViewItem { Tag: string path } && SameDocument(path, noteAbs))
             {
-                var body = await _fileService.ReadFileAsync(p);
-                _ipcRouter.SendNotification("editor.load", new { relPath = p, body });
+                var document = await DocumentSessions.OpenAsync(path);
+                await SendEditorDocument(document);
             }
-            catch (Exception ex) { Log.Warning(ex, "重载笔记失败: {Note}", noteAbs); }
         }
+        catch (Exception ex) { Log.Warning(ex, "重载笔记失败: {Note}", noteAbs); }
+        finally { _documentLoadGate.Release(); }
     }
 
     // 通用确认对话框：按钮正常大小、右对齐（不像默认 ContentDialog 那样两个按钮拉满整行）。

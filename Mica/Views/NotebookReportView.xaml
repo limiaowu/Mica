@@ -9,12 +9,12 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
 
     <!-- 单个笔记本的体检报告（只读 + 清理/定位）。被 MaintenancePage 在主从右侧复用。
-         · 单滚动条：整页一个 ScrollViewer，「笔记问题」「未引用图片」用 Expander 折叠，不再有内层滚动条。
+         · 单滚动条：整页一个 ScrollViewer；长列表通过 ItemsRepeater + StackLayout 按视口实现，不创建全部行。
          · 内容居中 + MaxWidth：解决宽窗口右侧大片空白。
          · 未引用图片**不再内联缩略图**（上百张同时解码会卡）→ 鼠标悬停时才解码一张做悬浮预览卡。 -->
-    <Grid>
-        <ScrollViewer Padding="28,20,28,28" HorizontalScrollMode="Disabled">
-            <StackPanel Spacing="20" MaxWidth="1040" HorizontalAlignment="Center">
+    <Grid SizeChanged="ReportViewport_SizeChanged">
+        <ScrollViewer Padding="28,20,28,28" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
+            <StackPanel x:Name="ReportBody" Spacing="20" Width="720" HorizontalAlignment="Center">
 
                 <!-- 标题（笔记本名 + 路径） -->
                 <StackPanel Spacing="2">
@@ -122,8 +122,9 @@
                                     Click="OnCleanAllIssues"/>
                         </Grid>
                     </Expander.Header>
-                    <ItemsControl x:Name="IssueList" Margin="-12,4,-12,0">
-                        <ItemsControl.ItemTemplate>
+                    <ItemsRepeater x:Name="IssueList" ElementPrepared="ReportRow_Prepared" ElementClearing="ReportRow_Clearing" VerticalCacheLength="1" Margin="-12,4,-12,0">
+                        <ItemsRepeater.Layout><StackLayout Orientation="Vertical"/></ItemsRepeater.Layout>
+                        <ItemsRepeater.ItemTemplate>
                             <DataTemplate x:DataType="local:IssueRow">
                                 <Grid ColumnSpacing="10" Padding="2,5">
                                     <Grid.ColumnDefinitions>
@@ -153,8 +154,8 @@
                                             Padding="10,4" Click="OnCleanIssue"/>
                                 </Grid>
                             </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
                 </Expander>
 
                 <!-- 未引用图片：.mica/assets 下没有任何笔记引用的文件，可一键清理（移到回收站）。可折叠（很多时默认收起）。
@@ -178,8 +179,9 @@
                                     Click="OnCleanOrphans"/>
                         </Grid>
                     </Expander.Header>
-                    <ItemsControl x:Name="OrphanList" Margin="-12,4,-12,0">
-                        <ItemsControl.ItemTemplate>
+                    <ItemsRepeater x:Name="OrphanList" ElementPrepared="ReportRow_Prepared" ElementClearing="ReportRow_Clearing" VerticalCacheLength="1" Margin="-12,4,-12,0">
+                        <ItemsRepeater.Layout><StackLayout Orientation="Vertical"/></ItemsRepeater.Layout>
+                        <ItemsRepeater.ItemTemplate>
                             <DataTemplate x:DataType="local:OrphanRow">
                                 <Grid ColumnSpacing="8" Padding="2,5" Background="Transparent">
                                     <Grid.ColumnDefinitions>
@@ -210,8 +212,8 @@
                                     </Button>
                                 </Grid>
                             </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                        </ItemsRepeater.ItemTemplate>
+                    </ItemsRepeater>
                 </Expander>
 
             </StackPanel>

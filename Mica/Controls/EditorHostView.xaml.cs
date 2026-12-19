@@ -51,14 +51,14 @@ public sealed partial class EditorHostView : UserControl
         e.AcceptedOperation = DataPackageOperation.Copy;
         if (e.DragUIOverride is { } ui)
         {
-            ui.Caption = "插入图片";
+            ui.Caption = "打开文件或插入图片";
             ui.IsContentVisible = true;
             ui.IsGlyphVisible = true;
         }
         e.Handled = true;
     }
 
-    // 放下：取文件绝对路径 + 落点坐标，抛 ImagesDropped 交宿主处理（落盘 → editor.dropImages 回传 web 插入）。
+    // 放下：取文件绝对路径 + 落点坐标，抛 ImagesDropped 交宿主处理（捕获落点会话 → 落盘 → 核对后插入）。
     // 异步取 StorageItems 期间用 Deferral 保活数据；坐标须在 await 前同步取（事件参数 await 后会失效）。
     private async void OnRootDrop(object sender, DragEventArgs e)
     {
@@ -81,6 +81,10 @@ public sealed partial class EditorHostView : UserControl
 
     public bool IsReady => EditorWebView.CoreWebView2 is not null;
 
+    // 演示复用已成功创建的浏览器环境，避免同一用户数据目录的默认环境配置不一致。
+    internal CoreWebView2Environment CoreEnvironment => EditorWebView.CoreWebView2?.Environment
+        ?? throw new InvalidOperationException("编辑器浏览器环境尚未就绪。");
+
     public void PostWebMessageAsJson(string json)
     {
         if (EditorWebView.CoreWebView2 is null)
@@ -92,9 +96,15 @@ public sealed partial class EditorHostView : UserControl
         EditorWebView.CoreWebView2.PostWebMessageAsJson(json);
     }
 
-    // 把键盘焦点交还给 WebView2，让网页里的 view.focus() 真正显示光标。点状态栏「源代码模式」开关等
-    // XAML 控件会把 OS 焦点抢走，此后网页内 focus() 只设 activeElement、却不画光标（用户反馈「切换后光标消失」）。
+    // 显式编辑命令需要时把键盘焦点交还 WebView2；模式切换不得调用，避免浏览器追逐旧选区。
     public void FocusEditor() => EditorWebView.Focus(FocusState.Programmatic);
+
+    // 独立于浏览器右键菜单的调试入口，菜单重构后仍可打开开发者工具。
+    public void OpenDevTools()
+    {
+        try { EditorWebView.CoreWebView2?.OpenDevToolsWindow(); }
+        catch (Exception ex) { Log.Warning(ex, "Failed to open editor DevTools"); }
+    }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
@@ -102,7 +112,7 @@ public sealed partial class EditorHostView : UserControl
 
         try
         {
-            var env = await CoreWebView2Environment.CreateAsync();
+            var env = await CoreWebView2Environment.CreateWithOptionsAsync(null, Mica.Services.AppPaths.WebView, null);
             await EditorWebView.EnsureCoreWebView2Async(env);
         }
         catch (Exception ex)
@@ -111,10 +121,12 @@ public sealed partial class EditorHostView : UserControl
         }
     }
 
-    // 拦截 https://img.mica.local/img?p=<abs> → 从磁盘读图同步返回（本地笔记图不大；
-    // WebResourceRequested 在 UI 线程，同步设 Response 最简单可靠）。失败/不存在返回 404。
-    private void OnImageResourceRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
+    // 拦截 https://img.mica.local/img?p=<abs> → 从磁盘返回图片流。这里不能 File.ReadAllBytes：
+    // 大图每次进入预加载区都会在 UI 线程额外分配一份完整 byte[]，随后 WebView 又持有压缩数据和
+    // 解码位图，长文档滚动时会叠加明显停顿和内存尖峰。直接交付文件流，由 WebView 按需读取。
+    internal static async void OnImageResourceRequested(CoreWebView2 sender, CoreWebView2WebResourceRequestedEventArgs args)
     {
+        var deferral = args.GetDeferral();
         try
         {
             var abs = TryResolveImagePath(args.Request.Uri);
@@ -125,9 +137,20 @@ public sealed partial class EditorHostView : UserControl
                 return;
             }
 
-            var stream = new MemoryStream(File.ReadAllBytes(abs)).AsRandomAccessStream();
+            // 图片的编辑器显示版本限制最长边，避免 WebView 按原始像素解码大图。缓存落在用户数据目录，
+            // 不修改笔记资产；不支持转码、动画或矢量格式会由服务自动回退原图。
+            var responsePath = await Mica.Services.ImagePreviewService.ResolveAsync(abs);
+            var file = new FileStream(
+                responsePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 64 * 1024,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var stream = file.AsRandomAccessStream();
             var headers =
-                $"Content-Type: {ContentTypeFor(abs)}\r\n" +
+                $"Content-Type: {ContentTypeFor(responsePath)}\r\n" +
+                $"Content-Length: {file.Length}\r\n" +
                 "Cache-Control: no-cache\r\n" +
                 "Access-Control-Allow-Origin: *";
             args.Response = sender.Environment.CreateWebResourceResponse(stream, 200, "OK", headers);
@@ -142,6 +165,7 @@ public sealed partial class EditorHostView : UserControl
             }
             catch { /* core gone */ }
         }
+        finally { deferral.Complete(); }
     }
 
     // 从 img.mica.local/img?p=<encoded> 取出 p、解码、规范化成绝对路径。
@@ -193,6 +217,7 @@ public sealed partial class EditorHostView : UserControl
         // Ctrl+1~6 / Ctrl+0 / Ctrl+Shift+Q/K 等快捷键全部失效。关掉后它们会冒泡回 XAML 由菜单处理。
         // 注意：这只影响浏览器级快捷键，编辑用的 Ctrl+C/V/X/Z（复制粘贴撤销）不受影响，仍正常工作。
         sender.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = false;
+        sender.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
 
         // 关掉 WebView2 自带的 Ctrl+滚轮缩放，改由 web 层用 CSS zoom 完全接管（main.ts），
         // 这样才能提供「重置 / 状态栏百分比 / 点击直接设 / 开关 Ctrl+滚轮」等功能。

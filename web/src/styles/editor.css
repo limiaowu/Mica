@@ -20,11 +20,12 @@
      if you want some Mica to show through. */
 
   --mica-surface: #ffffff; /* 书写区底色：纯白（对标 Typora，原 #f9f9f9 偏灰被吐槽「灰蒙蒙」）*/
+  --mica-scrollbar-thumb: rgba(96, 96, 96, 0.42);
+  --mica-scrollbar-thumb-hover: rgba(72, 72, 72, 0.62);
 
-  /* 图册容器底色：取 Fluent Design 云母(Mica)基色 ≈ 软件窗口色，让图册像「浮在白页上的窗口材质卡片」。
-     真实 Mica 随壁纸/强调色变，web 无法采样，故用 Fluent 标准基色近似（亮 #f3f3f3 / 暗见 body.dark）。
-     想精确对齐窗口色可由宿主 theme.update 把实际窗口背景色推过来覆盖此变量。 */
-  --mica-image-group-bg: #eef4f9;
+  /* 图册使用低对比 Fluent 卡片色：与正文有边界，但不抢图片本身的视觉重心。 */
+  --mica-image-group-bg: rgba(0, 0, 0, 0.025);
+  --mica-image-group-border: rgba(0, 0, 0, 0.14);
 
   /* 表格配色（亮色）——抽成变量方便随时调。深色值在 body.dark 里另设，勿在此固定死。
      · --mica-table-border：所有表格线（外框 + 单元格内框 + 表头下线），对标 Typora 的 #e2e2e2
@@ -79,9 +80,10 @@
   --cm-meta: #6e7781;
   --cm-punct: #57606a;
   --cm-invalid: #cf222e;
-  /* 代码块卡片底色（与行内代码 --mica-code-bg 区分，单独控制）。亮色用 GitHub 那种很浅的灰，
-     避免之前直接套 --mica-code-bg 显得偏深。 */
-  --mica-codeblock-bg: #f6f8fa;
+  /* 代码块使用独立内容面与工具栏，不再整块铺灰。 */
+  --mica-codeblock-bg: #ffffff;
+  --mica-codeblock-toolbar-bg: #f7f9fb;
+  --mica-codeblock-border: rgba(0, 0, 0, 0.12);
 }
 
 /* Dark theme. The host pushes mode:'dark' via the theme.update IPC, which adds
@@ -100,7 +102,10 @@ body.dark,
   --mica-code-bg: rgba(255, 255, 255, 0.08);
   --mica-inlinecode-bg: rgba(255, 255, 255, 0.10); /* 暗色：比书写区略亮 */
   --mica-surface: #202020;
-  --mica-image-group-bg: ##1c2126; /* 暗色云母基色：比书写区(#202020)略亮，像窗口材质卡片 */
+  --mica-scrollbar-thumb: rgba(210, 210, 210, 0.34);
+  --mica-scrollbar-thumb-hover: rgba(230, 230, 230, 0.52);
+  --mica-image-group-bg: rgba(255, 255, 255, 0.035);
+  --mica-image-group-border: rgba(255, 255, 255, 0.14);
   /* 表格配色（深色）：用中性半透明，叠在深底上自然——别套亮色那套固定 hex */
   --mica-table-border: rgba(255, 255, 255, 0.14);
   --mica-table-shade: rgba(255, 255, 255, 0.05);
@@ -139,8 +144,16 @@ body.dark,
   --cm-meta: #7f848e;
   --cm-punct: #abb2bf;
   --cm-invalid: #e06c75;
-  /* 暗色用 One Dark 的背景，与上面那套语法配色同源、更协调 */
-  --mica-codeblock-bg: #282c34;
+  /* 暗色使用偏黑的编辑器表面，与 One Dark 语法色协调。 */
+  --mica-codeblock-bg: #1f2329;
+  --mica-codeblock-toolbar-bg: rgba(255, 255, 255, 0.045);
+  --mica-codeblock-border: rgba(255, 255, 255, 0.14);
+}
+
+/* 页面滚动条属于 html；body 的暗色变量不会向祖先继承，因此在根节点同步覆盖。 */
+html:has(body.dark) {
+  --mica-scrollbar-thumb: rgba(210, 210, 210, 0.34);
+  --mica-scrollbar-thumb-hover: rgba(230, 230, 230, 0.52);
 }
 
 html, body {
@@ -165,6 +178,24 @@ html, body {
 body {
   background: var(--mica-surface);
 }
+
+/* WebView2 使用 Chromium 滚动条：保持窄轨道、隐藏两端箭头，视觉贴近 WinUI 3。 */
+html {
+  scrollbar-width: thin;
+  scrollbar-color: var(--mica-scrollbar-thumb) transparent;
+  scrollbar-gutter: stable;
+}
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  min-height: 32px;
+  background: var(--mica-scrollbar-thumb);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--mica-scrollbar-thumb-hover); }
 
 /* Raw-markdown source view (toggled from 视图 → 源代码模式).
    现在是 CodeMirror 6 容器（行号 + 语法高亮，见 web/src/editor/sourceMode.ts）。
@@ -203,6 +234,7 @@ body {
   min-height: 100vh;
   box-sizing: border-box;
   padding: 24px max(48px, calc((100% - var(--mica-editor-width)) / 2));
+  padding-bottom: calc(24px + var(--mica-editor-runway, 0px));
   /* ProseMirror 要求可编辑元素的 white-space 为 pre/pre-wrap（否则控制台告警、
      且多空格/行尾空格渲染异常）。等价于官方 prosemirror.css 的设定。 */
   white-space: pre-wrap;
@@ -212,12 +244,58 @@ body {
 /* 首行缩进（设置项 EditorFirstLineIndent → editor.config 推 firstLineIndent → body 挂类）。
    只缩进顶层段落（`.ProseMirror > p`），不动列表/引用/表格里的段落，避免缩进叠加错乱。 */
 body.first-line-indent .milkdown .ProseMirror > p { text-indent: 2em; }
-/* 注：图片已是块级节点、不在 `> p` 里，故首行缩进天然不影响它，无需再排除。 */
-/* 首行缩进模式下，顶层列表整体右移一点，与缩进的段落协调（对标 Typora；默认列表项目符号落在
-   padding 区、比 2em 首行缩进还靠左，看着「往前突出」）。只移顶层列表，嵌套列表保持相对缩进。
-   ★想调列表缩进量改这里的 margin-left（值越大越往右；不用太多）。 */
-body.first-line-indent .milkdown .ProseMirror > ul,
-body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
+
+/* 长文档的普通文本始终参与绘制，快速拖动滚动条时不会等待 content-visibility 才补字。
+   仅图片、代码、公式、HTML、折叠块和表格等重组件保留浏览器级窗口化。 */
+/* 排除正文作为浏览器自动滚动锚点：未测块、图片或公式在滚动中得到真实高度时，Chromium 否则会
+   反向改 scrollTop 来维持旧锚点，表现为滚轮向上却被拉回原处。Mica 的主动定位由 scrollCoordinator 负责。 */
+body.mica-long-document .milkdown .ProseMirror {
+  overflow-anchor: none;
+}
+/* 重组件也不再用统一 260px 的 content-visibility 估高。图片仍由 NodeView
+   自行管理视口加载和宽高比，占位参与正常布局，避免首次进入视口时章节跳动。 */
+/* 图片仍是段落里的行内原子；图片段落由节点样式自行保持独占，不额外叠加图片缩进。 */
+/* 三类列表首级统一四字符，嵌套每级再增加两字符；不叠加正文首行缩进。 */
+.milkdown .ProseMirror ul,
+.milkdown .ProseMirror ol { padding-inline-start: 4em; }
+.milkdown .ProseMirror :is(ul, ol) :is(ul, ol) { padding-inline-start: 2em; }
+
+/* 列表中的代码/公式/表格等仍遵循 ProseMirror 的 `paragraph block*` 结构。首个空段只负责
+   标准 Enter/Backspace 行为，不应占据一整行。圆点和序号保留浏览器原生 ::marker，
+   这样字号、缩放和多位序号都继续服从平台排版；这里只折叠不可见的结构段。 */
+.milkdown li.mica-list-boundary-item {
+  position: relative;
+}
+.milkdown li.mica-list-boundary-item > p:first-child {
+  min-height: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  line-height: 0;
+  overflow: visible;
+}
+
+/* 非任务列表的语义块统一以 schema 必需的首段作为原生 ::marker 基线。
+   这个零宽行盒属于所有块共有的列表容器结构，不再让浏览器从图片、图册、
+   flex 行或表格各自推导基线，因此序号/圆点在不同块前保持同一位置。 */
+.milkdown li.mica-list-boundary-item:not([data-item-type="task"]) > p:first-child {
+  line-height: 1.7;
+}
+.milkdown li.mica-list-boundary-item:not([data-item-type="task"]) > p:first-child::before {
+  content: '\200B';
+}
+.milkdown li.mica-list-boundary-item > p:first-child > br.ProseMirror-trailingBreak {
+  display: none;
+}
+.milkdown li.mica-list-boundary-item > p:first-child + *:not(.mica-block-edge-dom-anchor),
+.milkdown li.mica-list-boundary-item > p:first-child + .mica-block-edge-dom-anchor + * {
+  margin-top: 0;
+}
+/* 列表内的首个媒体块必须紧跟标记，因此上边距会被上面的结构规则压掉；
+   与后续列表项/块的视觉间隔由 li 本身承担，避免子块 margin 折叠出容器。 */
+.milkdown li.mica-list-boundary-item:has(> .mica-image-wrap, > .mica-image-group) {
+  margin-bottom: 0.6em;
+}
 
 /* Headings */
 .milkdown h1, .milkdown h2, .milkdown h3,
@@ -296,6 +374,8 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
   padding-left: 16px;
   color: var(--mica-fg-muted);
 }
+/* 开启首行缩进时，引用正文与普通正文保持同样的 2em 首行缩进。 */
+body.first-line-indent .milkdown blockquote > p { text-indent: 2em; }
 
 /* ===== 表格（HTML 表格节点，见 htmlTable.ts）=====
    表格直接渲染成 <table>（不再有 prosemirror-tables 的 .tableWrapper，本轮未启用列宽拖拽）。
@@ -306,12 +386,26 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
    配色用中性 rgba，明暗两套主题自动适配。线宽用 --mica-table-border-width（默认 1px）。 */
 /* 横向滚动容器（toDOM 给每张表外包一层 .mica-table-scroll）：宽表只在本层内横向滚动，
    不再撑出整个文档的横向滚动条（对标 Typora）。窄表/占满表不超宽时无滚动条。 */
-.milkdown .mica-table-scroll { max-width: 100%; overflow-x: auto; }
-/* 容器在的时候竖直外边距移到容器上，避免 overflow 容器内再留 margin 让滚动条离表格太远。 */
-.milkdown .mica-table-scroll > table { margin-top: 0; margin-bottom: 0; }
-.milkdown .mica-table-scroll { margin: 0.9em 0; }
+.milkdown .mica-table-scroll {
+  --mica-table-radius: 0px;
+  position: relative;
+  max-width: 100%;
+  overflow-x: auto;
+  margin-block: 0.9em;
+  border-radius: var(--mica-table-radius);
+}
+.milkdown .mica-table-scroll[data-width="full"] { width: 100%; }
+.milkdown .mica-table-scroll[data-width="auto"] { width: fit-content; }
+.milkdown .mica-table-scroll[data-width="auto"][data-align="center"] { margin-inline: auto; }
+.milkdown .mica-table-scroll[data-width="auto"][data-align="right"] { margin-left: auto; margin-right: 0; }
+.milkdown .mica-table-scroll > table {
+  margin-top: 0;
+  margin-bottom: 0;
+  border-radius: var(--mica-table-radius, 0px) !important;
+}
 
 .milkdown table {
+  --mica-table-radius: 0px;
   border-collapse: separate;
   border-spacing: 0;
   width: auto;
@@ -321,7 +415,7 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
   /* 外框四条边都画（圆角才能四个角都圆——只画上/左会让另外三角缺圆角）；右/下边缘的「单元格内框」
      与外框重叠造成的双线，靠下面 .mica-edge-right/.mica-edge-bottom 去掉，**不再用 :last-child**。 */
   border: var(--mica-table-border-width, 1px) solid var(--mica-table-border);
-  border-radius: 8px; /* 无内联 radius 时的默认圆角（有内联/data-radius 的表格由 toDOM 覆盖） */
+  border-radius: var(--mica-table-radius); /* 无内联 radius 时的默认圆角（有内联/data-radius 的表格由 toDOM 覆盖） */
   overflow: hidden;
 }
 .milkdown th, .milkdown td {
@@ -448,15 +542,42 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
 .milkdown table.mica-table-rainbow tbody tr:nth-child(12n + 11) td { background: hsla(300, 95%, 65%, 0.1); }/* 桃红 */
 .milkdown table.mica-table-rainbow tbody tr:nth-child(12n + 12) td { background: hsla(330, 95%, 65%, 0.1); }/* 玫瑰粉 */
 
-/* 选中单元格（拖选/整列整行选）：用 ::after 叠加层画蓝色高亮，保证盖在 hover/斑马等底色之上
-   （修「鼠标停在选中行时灰色 hover 覆盖了蓝色选区」）。th/td 已 position:relative。 */
-.milkdown .selectedCell::after {
+/* 拖选单元格：与块选择一样只画 Windows 强调色外框，不叠灰底。
+   四条边由 htmlTable.ts 按 TableMap 计算，rowspan/colspan 下也不会画出内部强调色网格。 */
+.milkdown .selectedCell::after,
+.milkdown .mica-document-selected-cell::after {
   content: '';
   position: absolute;
   inset: 0;
-  background: rgba(80, 150, 255, 0.22);
+  box-sizing: border-box;
+  background: transparent;
+  border: 0 solid var(--mica-accent, var(--mica-link));
+  box-shadow: none;
   pointer-events: none;
   z-index: 2;
+}
+.milkdown :is(.selectedCell, .mica-document-selected-cell).mica-selection-top::after { border-top-width: 2px; }
+.milkdown :is(.selectedCell, .mica-document-selected-cell).mica-selection-right::after { border-right-width: 2px; }
+.milkdown :is(.selectedCell, .mica-document-selected-cell).mica-selection-bottom::after { border-bottom-width: 2px; }
+.milkdown :is(.selectedCell, .mica-document-selected-cell).mica-selection-left::after { border-left-width: 2px; }
+.milkdown :is(.selectedCell, .mica-document-selected-cell).mica-selection-top.mica-selection-left::after {
+  border-top-left-radius: var(--mica-table-radius, 0px);
+}
+.milkdown :is(.selectedCell, .mica-document-selected-cell).mica-selection-top.mica-selection-right::after {
+  border-top-right-radius: var(--mica-table-radius, 0px);
+}
+.milkdown :is(.selectedCell, .mica-document-selected-cell).mica-selection-bottom.mica-selection-right::after {
+  border-bottom-right-radius: var(--mica-table-radius, 0px);
+}
+.milkdown :is(.selectedCell, .mica-document-selected-cell).mica-selection-bottom.mica-selection-left::after {
+  border-bottom-left-radius: var(--mica-table-radius, 0px);
+}
+
+/* CellSelection 与全文选中的整表框都自己负责遮罩；只隐藏所选表格内部的浏览器文字选区，
+   不能挂在 ProseMirror 根上，否则 Ctrl+A 时表格外正文的选区底色也会一起消失。 */
+.milkdown table:has(.selectedCell, .mica-document-selected-cell)::selection,
+.milkdown table:has(.selectedCell, .mica-document-selected-cell) ::selection {
+  background: transparent;
 }
 /* 列宽拖拽手柄：悬停在列右缘时显示一条蓝色竖线 */
 .milkdown .column-resize-handle {
@@ -720,26 +841,28 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
 
 /* ===== 任务列表 =====
    GFM 的任务项只渲染 <li data-item-type="task" data-checked="true|false">（无真实勾选框，
-   crepe 主题才补 UI），这里用 CSS 画勾选框。复选框画在 li 内部左侧 padding 区（正向偏移，
-   保证点击命中 li，配合 createEditor 的 handleClickOn 切换 checked）。 */
+   crepe 主题才补 UI），这里用 CSS 画勾选框。任务项本身是统一容器，复选框固定在容器左侧，
+   不再跟随首段的居中图片、图册宽度或块内容排版移动。 */
 .milkdown li[data-item-type="task"] {
+  position: relative;
   list-style: none;
+  padding-left: 0;
 }
-/* 勾选框（外框）：画成**段落首行内的行内元素**（li > p 的 ::before），用 vertical-align:middle 对齐。
-   为什么不用绝对定位：绝对定位锚到「行盒」，而行盒中心 ≠ 文字光学中心，且中/英文字形在行盒里的视觉
-   位置略有差异 → 各种内容对不齐、没法通吃。改用行内 ::before + vertical-align:middle 后，对齐基准是
-   **父元素的字体度量（baseline + x-height/2）**，与具体填什么字（中文/全大写/全小写/中英夹杂）无关，
-   故各种内容都稳定对齐。对勾用单元素背景 SVG（伪元素只有一个 ::before 可用，::after 无法锚到 ::before）。
-   ★整体上下微调改下面的 top（负=上移）；左右间距改 margin-right；对勾大小改 background-size。 */
+/* 空段高亮也不能改变方框的定位容器，始终相对 li 定位。 */
+.milkdown li[data-item-type="task"] > p:first-of-type { position: static; }
+/* 勾选框固定到 li，而不是锚到段落行盒。这样无论首段是文字、居中图片还是空结构段，
+   标记列都始终位于列表项最左侧。top 以正文首行高度为基准，块内容只向下扩展。 */
 .milkdown li[data-item-type="task"] > p:first-of-type::before {
   content: "";
-  display: inline-block;
-  vertical-align: middle;
-  position: relative;
-  top: -0.05em;        /* ← 细调：相对字体中线略上移，视觉更居中（负=上移） */
+  display: block;
+  position: absolute;
+  /* 正文行高是 1.7，1.1em 方框垂直居中后的理论起点约为 0.3em；
+     额外补半个像素的视觉差，避免方框看起来浮在文字上方。 */
+  top: 0.35em;
+  left: -1.6em;
   width: 1.1em;
   height: 1.1em;
-  margin-right: 0.5em;
+  margin: 0;
   box-sizing: border-box;
   border: 1.5px solid var(--mica-fg-muted);
   border-radius: 4px;
@@ -757,10 +880,43 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
   background-color: var(--mica-accent, var(--mica-link));
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3.5 8.5 7 12l5.5-6.5'/%3E%3C/svg%3E");
 }
-/* 已完成项文字淡化 + 删除线（对标 Typora/常见笔记） */
+/* 删除线交给浏览器随文本布局/滚动，不再逐帧扫描全文并绘制 fixed 浮层。
+   只装饰直属段落，不贯穿任务内的表格、图册和未完成的嵌套任务。 */
 .milkdown li[data-item-type="task"][data-checked="true"] {
   color: var(--mica-fg-muted);
-  text-decoration: line-through;
+}
+.milkdown li[data-item-type="task"][data-checked="true"] > p {
+  text-decoration-line: line-through;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--mica-fg-muted);
+}
+
+/* 块有自己的背景和前景色，不能只继承任务项的文字颜色。 */
+.milkdown li[data-item-type="task"][data-checked="true"] > :not(p):not(ul):not(ol) {
+  opacity: 0.75;
+  filter: none;
+}
+/* 表格本就使用浅色细线，保持其对比；完成状态由左侧强调色勾选框表达。 */
+.milkdown li[data-item-type="task"][data-checked="true"] > .mica-table-scroll,
+.milkdown li[data-item-type="task"][data-checked="true"] > table { opacity: 1; }
+
+/* 空段选中标记由文档范围决定，不使用浏览器对 br 的方向相关高亮。 */
+.milkdown :is(.mica-empty-paragraph, p:has(> br.ProseMirror-trailingBreak:only-child))::selection,
+.milkdown :is(.mica-empty-paragraph, p:has(> br.ProseMirror-trailingBreak:only-child)) > br::selection {
+  background: transparent;
+}
+.milkdown :is(.mica-empty-paragraph, p:has(> br.ProseMirror-trailingBreak:only-child)) {
+  position: relative;
+}
+.milkdown .mica-empty-paragraph-selected::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 1lh;
+  width: 0.4em;
+  background: var(--mica-selection, rgba(128, 128, 128, 0.3));
+  pointer-events: none;
 }
 
 /* Wikilinks (custom) */
@@ -771,83 +927,369 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
   text-decoration-style: dotted;
 }
 
-/* ===== 行内嵌入（行内公式 / 行内代码，共用 inlineEmbedView 三态 nodeView）=====
-   结构：.mica-embed.<rootClass> > .mica-embed-render（渲染态）
-       + .mica-embed-reveal（区分符 .mica-embed-delim + 编辑 <input> .mica-embed-src）
-       + .mica-embed-preview（公式预览卡片；代码无）。
-   三态由 nodeView 切 display：渲染 / 显露(.is-revealed) / 编辑(.is-editing)。 */
-.milkdown .mica-embed { display: inline; position: relative; } /* relative：预览卡片定位锚点 */
-.milkdown .mica-embed-render { cursor: text; }
-.milkdown .mica-embed-reveal { display: inline; }
-.milkdown .mica-embed-delim { color: var(--mica-fg-muted); user-select: none; } /* 区分符（$/反引号）弱化色，非紫色 */
-.milkdown .mica-embed-empty { /* 空内容轻提示 */
-  color: var(--mica-fg-muted); opacity: 0.6; font-size: 0.85em; font-family: var(--mica-font-body);
+/* ===== 行内源码元素（真实文本 mark）=====
+   反引号/$ 与内容均留在 ProseMirror 文本中。离开时把定界符压成零宽，进入时显示真实字符并允许
+   当前句子自然后移；页面级水平稳定由 html 的 scrollbar-gutter 保证。 */
+.milkdown .mica-inline-source {
+  position: relative;
+  text-indent: 0;
+  caret-color: var(--mica-fg);
 }
-/* 编辑用 <input>：无边框透明、与正文同基线、字体随父容器、按内容精确收缩 */
-.milkdown .mica-embed-src {
-  box-sizing: border-box;
+.milkdown .mica-inline-marker-hidden,
+.milkdown .mica-inline-source-hidden {
+  display: inline;
+  font-size: 0;
+  white-space: nowrap;
+}
+.milkdown .mica-inline-marker-visible {
+  color: var(--mica-fg-muted);
+  font-family: var(--mica-font-mono);
+  white-space: nowrap;
+}
+/* 链接的右侧标记包含完整 ](URL)，必须允许长地址视觉折行；源码不插入换行。 */
+.milkdown .mica-inline-marker-visible.mica-inline-marker-wrappable {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.milkdown .mica-inline-html-editing-source {
+  color: var(--mica-fg-muted);
+  font-family: var(--mica-font-mono);
+  white-space: pre-wrap;
+}
+.milkdown .mica-inline-break-source {
   display: inline-block;
-  border: none; padding: 0; margin: 0;
-  background: transparent;
-  color: var(--mica-fg);            /* 编辑时源码正常色，不是主题色 */
-  font-family: inherit; font-size: inherit; line-height: inherit; /* 表单控件默认不继承字体，显式继承父容器 */
-  vertical-align: baseline;         /* <input> 有文本基线，与正文对齐（修「源码上移」） */
-  min-width: 0; width: auto; height: auto;  /* 空内容时贴合到近零宽（两区分符紧贴，修「无选区插入时中间一大段空白」） */
-  text-align: left; resize: none; outline: none; overflow: hidden;
-  field-sizing: content;            /* 精确贴合内容宽度（消除与闭区分符空隙、空近零宽；旧内核走 JS ch 退路） */
+  width: 0;
+  color: transparent;
+  font-family: var(--mica-font-mono);
+  white-space: nowrap;
 }
-
-/* 行内公式：源码等宽、与正文同字号；预览卡片浮在下方居中对齐 $…$ 中点 */
-.milkdown .mica-math-inline { margin: 0 0.18em; }               /* 与前后文字留一点点距离 */
-.milkdown .mica-math-inline .mica-embed-reveal { font-family: var(--mica-font-mono); }
-.milkdown .mica-math-inline .mica-embed-preview {
-  position: absolute; top: 100%; left: 50%; transform: translateX(-50%); /* 预览中点对齐 $…$ 中点 */
-  margin-top: 6px; z-index: 20; white-space: nowrap;
+.milkdown .mica-inline-break-visible {
+  color: var(--mica-fg-muted);
+}
+/* 粗斜体嵌套时，内层边界在 PM 结构上位于外层 semantic mark 内。格式符本身始终使用
+   普通正文基线，不能继承粗体/斜体，否则同一串星号会出现高低和粗细不一致。 */
+.milkdown .mica-inline-format-marker {
+  font-family: var(--mica-font-mono);
+  font-style: normal;
+  font-weight: 400;
+  line-height: inherit;
+  vertical-align: baseline;
+  letter-spacing: 0;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+/* 普通多余星号与显式转义星号继续继承正文的粗/斜体语义，使用字体原生基线。 */
+.milkdown [data-mica-raw-punctuation],
+.milkdown [data-mica-inline-escape] {
+  line-height: inherit;
+}
+.milkdown .mica-inline-code-source {
+  display: inline;
+  font-family: var(--mica-font-mono);
+  font-size: 1em;
+  /* Cascadia Code 的 400 比中文回退字形视觉上更重；变量字重稍降，只影响拉丁字形。 */
+  font-weight: 300;
+  line-height: inherit;
+  /* Cascadia Code 会把 *** 等运算符串替换成上下文连字，造成中间字符偏离基线。 */
+  font-kerning: none;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+.milkdown .mica-inline-code-content {
+  box-sizing: border-box;
+  padding: 0 3px;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  border-radius: 4px;
+  background: var(--mica-inlinecode-bg);
+  color: var(--mica-accent, var(--mica-link));
+  line-height: inherit;
+  vertical-align: baseline;
+  /* 仅视觉折行，不往源码插入换行；跨行处不重复绘制首尾圆角和边框。 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: slice;
+  box-decoration-break: slice;
+}
+.mica-inline-code-caret {
+  display: none;
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  background: var(--mica-fg);
+  animation: mica-caret-blink 1.1s steps(1, end) infinite;
+}
+.milkdown .ProseMirror.mica-inline-code-caret-active,
+.milkdown .ProseMirror.mica-inline-code-caret-active .mica-inline-source {
+  caret-color: transparent;
+}
+@keyframes mica-caret-blink {
+  50%, 100% { visibility: hidden; }
+}
+.milkdown .mica-inline-strong-source { font-weight: inherit; }
+.milkdown .mica-inline-strong-content { font-weight: 700; }
+.milkdown .mica-inline-emphasis-source { font-style: inherit; }
+.milkdown .mica-inline-emphasis-content { font-style: italic; }
+.milkdown .mica-inline-strikethrough-source { text-decoration: inherit; }
+.milkdown .mica-inline-strikethrough-content { text-decoration: line-through; }
+.milkdown .mica-inline-math-source {
+  display: inline;
+  font-family: var(--mica-font-mono);
+  white-space: nowrap;
+}
+.milkdown .mica-inline-math-content { color: var(--mica-fg); }
+.milkdown .mica-inline-math-rendered {
+  display: inline-block;
+  margin: 0 0.12em;
+  cursor: text;
+  text-indent: 0;
+  vertical-align: baseline;
+  white-space: nowrap;
+}
+.milkdown .mica-inline-math-rendered.mica-inline-math-pending {
+  visibility: hidden;
+  min-height: 1em;
+  font-family: var(--mica-font-mono);
+}
+.milkdown .mica-inline-math-preview-anchor {
+  display: inline-block;
+  position: relative;
+  width: 0;
+  height: 0;
+  text-indent: 0;
+  vertical-align: baseline;
+}
+.mica-inline-math-preview {
+  position: fixed;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+  box-sizing: border-box;
+  overflow: hidden;
+  font-size: var(--mica-font-size);
+  color: var(--mica-fg);
+  /* 已勾选任务的统一删除线位于 documentElement 的 z-index:40 覆盖层；
+     公式预览卡片必须盖住它，否则删除线会从卡片中央穿过。 */
+  z-index: 50;
+  white-space: nowrap;
+  pointer-events: none;
   font-family: var(--mica-font-body);
+  text-indent: 0;
   background: var(--mica-surface);
   border: 1px solid rgba(128, 128, 128, 0.25);
-  border-radius: 8px; padding: 8px 12px;
+  border-radius: 8px;
+  padding: 8px 12px;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
 }
-
-/* 行内代码：渲染态 = chip（主题色文字 + 更白底 + 细边）；显露/编辑态 = `源码`（正常色、反引号 muted、无底） */
-.milkdown .mica-inline-code { margin: 0 0.15em; }               /* chip 与前后【外部】文字留距 */
-.milkdown .mica-inline-code .mica-embed-render {
-  font-family: var(--mica-font-mono); font-size: 0.9em;
-  background: var(--mica-inlinecode-bg);
-  color: var(--mica-accent, var(--mica-link));                  /* 主题色（宿主经 theme.update 推 --mica-accent） */
-  border: 1px solid rgba(128, 128, 128, 0.18);
-  padding: 1px 5px; border-radius: 4px;
+/* pointer-events:none 不能阻止原生范围选中；预览及 KaTeX 子元素均不参与文本选择。 */
+.milkdown .mica-inline-math-preview-anchor,
+.mica-inline-math-preview,
+.mica-inline-math-preview * {
+  user-select: none;
+  -webkit-user-select: none;
 }
-.milkdown .mica-inline-code .mica-embed-reveal { font-family: var(--mica-font-mono); font-size: 0.9em; }
+.milkdown .mica-embed-empty {
+  color: var(--mica-fg-muted);
+  opacity: 0.6;
+  font-size: 0.85em;
+  font-family: var(--mica-font-body);
+}
 
 /* ===== 块级公式（KaTeX，createMathBlockView）=====
-   渲染态 .mica-math-render / 显露编辑态 .mica-math-reveal（$$ 包裹 textarea .mica-math-src）/ 预览 .mica-math-preview。 */
-.milkdown .mica-math-block { display: block; text-align: center; margin: 0.8em 0; }
+   普通态只显示预览；悬浮时右上角显示紧凑操作区；点击公式进入源码 + 固定预览的编辑态。 */
+.milkdown .mica-math-block {
+  display: block;
+  position: relative;
+  text-align: center;
+  margin: 0.8em 0;
+}
 .milkdown .mica-math-render { cursor: pointer; }
-.milkdown .mica-math-block .mica-math-reveal { display: block; text-align: left; font-family: var(--mica-font-mono); }
-.milkdown .mica-math-delim { color: var(--mica-fg-muted); user-select: none; }
-.milkdown .mica-math-block .mica-math-delim { display: block; } /* 块级 $$ 各自成行 */
-.milkdown .mica-math-empty {
+.milkdown .mica-math-editor-card {
+  box-sizing: border-box;
+  overflow: visible;
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+}
+.milkdown .mica-math-toolbar {
+  display: none;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 28px;
+  box-sizing: border-box;
+  padding: 3px 8px;
+  border-bottom: 0;
+  color: var(--mica-fg-muted);
+  font-family: var(--mica-font-body);
+  font-size: 0.78em;
+}
+.milkdown .mica-math-block:hover:not(.is-editing) .mica-math-toolbar {
+  /* 普通悬浮工具栏覆盖在块内右上角，不参与布局，也不会让公式突然变高。 */
+  position: absolute;
+  z-index: 3;
+  top: 4px;
+  left: auto;
+  right: 4px;
+  display: flex;
+  width: auto;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 5px 5px 0 0;
+  background: color-mix(in srgb, var(--mica-codeblock-toolbar-bg) 92%, transparent);
+  box-shadow: none;
+}
+.milkdown .mica-math-block:hover:not(.is-editing) .mica-math-editor-card {
+  border-color: var(--mica-codeblock-border);
+  background: var(--mica-codeblock-bg);
+}
+.milkdown .mica-math-block.is-editing .mica-math-editor-card {
+  overflow: hidden;
+  border-color: rgba(128, 128, 128, 0.28);
+  background: var(--mica-surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+.milkdown .mica-math-block.is-editing .mica-math-toolbar {
+  position: relative;
+  display: flex;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+}
+.milkdown .mica-math-toolbar-title { margin-right: auto; }
+/* 普通悬浮态只显示可操作按钮；“公式”只是信息标签，留在编辑态左侧即可。 */
+.milkdown .mica-math-block:hover:not(.is-editing) .mica-math-toolbar-title { display: none; }
+.milkdown .mica-math-copy,
+.milkdown .mica-math-action {
+  min-width: 48px;
+  height: 26px;
+  border: 0;
+  border-radius: 4px;
+  padding: 0 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.milkdown .mica-math-copy:hover,
+.milkdown .mica-math-action:hover { background: rgba(128, 128, 128, 0.12); }
+.milkdown .mica-math-block .mica-math-reveal {
+  display: none;
+  padding: 0;
+  background: color-mix(in srgb, var(--mica-surface) 94%, var(--mica-fg) 6%);
+  text-align: left;
+  font-family: var(--mica-font-mono);
+}
+.milkdown .mica-math-block.is-editing .mica-math-reveal { display: block; }
+.milkdown .mica-math-delim {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 1.5em;
+  padding-right: 8px;
+  color: var(--mica-fg-muted);
+  user-select: none;
+}
+.milkdown .mica-math-source-body {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  align-items: stretch;
+}
+.milkdown .mica-math-source-gutter {
+  display: grid;
+  grid-template-rows: 1.5em minmax(1.5em, auto) 1.5em;
+  border-right: 1px solid rgba(128, 128, 128, 0.16);
+}
+.milkdown .mica-math-line-numbers {
+  box-sizing: border-box;
+  padding: 0 8px 0 0;
+  color: var(--mica-fg-muted);
+  font-family: var(--mica-font-mono);
+  font-size: 0.92em;
+  line-height: 1.5;
+  text-align: right;
+  white-space: pre;
+  user-select: none;
+}
+.milkdown .mica-math-source-column {
+  min-width: 0;
+  padding: 1.5em 0;
+}
+.milkdown .mica-math-empty,
+.milkdown .mica-html-preview-body > .mica-html-empty {
   color: var(--mica-fg-muted); opacity: 0.6; font-size: 0.85em; font-family: var(--mica-font-body);
+  display: block;
+  text-align: center;
+  font-style: italic;
 }
 .milkdown .mica-math-block .mica-math-src {
-  box-sizing: border-box; display: block; width: 100%; margin: 4px 0;
-  border: none; padding: 0; background: transparent; color: var(--mica-fg);
-  font-family: var(--mica-font-mono); font-size: 0.92em; line-height: 1.5;
-  text-align: left; resize: none; outline: none; overflow: hidden;
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  border: none;
+  padding: 0 10px;
+  background: transparent;
+  color: var(--mica-fg);
+  caret-color: var(--mica-fg);
+  font-family: var(--mica-font-mono);
+  font-size: 0.92em;
+  line-height: 1.5;
+  text-align: left;
+  resize: none;
+  outline: none;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: pre;
 }
 .milkdown .mica-math-block .mica-math-preview {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   font-family: var(--mica-font-body);
+  background: transparent;
+  border-top: 0;
+  padding: 2px 12px;
+  margin: 0;
+  text-align: center;
+  max-height: min(42vh, 320px);
+  overflow: auto;
+}
+.milkdown .mica-math-block .mica-math-preview.mica-math-preview-pending {
+  visibility: hidden;
+}
+.milkdown .mica-math-block.is-editing .mica-math-preview {
   background: var(--mica-surface);
-  border: 1px solid rgba(128, 128, 128, 0.25);
-  border-radius: 8px; padding: 8px 12px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
-  margin: 6px auto 0; text-align: center; max-width: 100%; overflow-x: auto;
+  border-top: 1px solid rgba(128, 128, 128, 0.22);
+}
+.milkdown .mica-math-block.is-editing.ProseMirror-selectednode {
+  outline: none;
+}
+body.dark .milkdown .mica-math-block.is-editing .mica-math-editor-card {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
 }
 
-.milkdown .katex { font-size: 1.12em; line-height: normal; } /* KaTeX 字形偏小，略放大与正文等大 */
+.milkdown .katex,
+.mica-inline-math-preview .katex { font-size: 1.12em; line-height: normal; } /* 浮层沿用正文的公式字号 */
 
+/* 分隔线视觉仍是一条细线，但语义盒保留足够高度，方便点击、框选和显示块边界光标。 */
+.milkdown hr {
+  box-sizing: border-box;
+  height: 20px;
+  margin: 0.35em 0;
+  border: 0;
+  background: linear-gradient(
+    to bottom,
+    transparent calc(50% - 0.5px),
+    var(--mica-border, rgba(127, 127, 140, 0.45)) calc(50% - 0.5px),
+    var(--mica-border, rgba(127, 127, 140, 0.45)) calc(50% + 0.5px),
+    transparent calc(50% + 0.5px)
+  );
+  cursor: text;
+}
 /* ===== 代码块（CodeMirror 6，@milkdown/components/code-block） =====
    渲染结构：.milkdown-code-block（卡片）> .tools（右上工具栏：语言选择 + 复制）
    + .codemirror-host（CM 挂载点）；初始化前是 .milkdown-code-block-placeholder(pre)。
@@ -855,18 +1297,23 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
 .milkdown .milkdown-code-block {
   position: relative;
   background: var(--mica-codeblock-bg);
-  border: 1px solid rgba(128, 128, 128, 0.18);
+  border: 1px solid var(--mica-codeblock-border);
   border-radius: 8px;
   margin: 0.6em 0;
   padding: 8px 12px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
 }
-/* 初始化前占位 pre：去掉自身卡片样式，避免与外层重复；留出顶部工具栏空间 */
+/* Milkdown 在视口外把 CM 换回 pre。20:51 的实测日志显示旧占位比 CM 高 0.8px；
+   172 个代码块依次卸载时，这个小误差会累计为可见的缓慢位移。 */
 .milkdown .milkdown-code-block-placeholder {
   margin: 0;
-  padding: 26px 0 0;
+  padding: 40.2px 0 6px;
   background: transparent;
   overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.6;
 }
+.milkdown .milkdown-code-block-placeholder code { font-size: 1em; line-height: inherit; }
 
 /* 顶部工具栏：占据正常流的一行（右对齐），把代码内容自然顶到下方，避免与首行代码重叠。
    仍用 position:relative 作为语言下拉面板(.list-wrapper)的定位锚点。 */
@@ -876,7 +1323,12 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
-  margin-bottom: 2px;
+  min-height: 26px;
+  margin: -8px -12px 6px;
+  padding: 4px 8px;
+  background: var(--mica-codeblock-toolbar-bg);
+  border-bottom: 1px solid var(--mica-codeblock-border);
+  border-radius: 6px 8px 0 0;
 }
 .milkdown .milkdown-code-block .language-button,
 .milkdown .milkdown-code-block .copy-button {
@@ -984,21 +1436,95 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
    caret 透明掉、只留横线。块级图片同样需要它（上一轮误删导致复发）。 */
 .milkdown .ProseMirror:has(.ProseMirror-gapcursor) { caret-color: transparent; }
 
-/* ===== 图片（自定义 image 节点，**行内原子 + 严格独占一行**）=====
+/* ===== 语义块的行式边缘光标 =====
+   代码、公式、表格、块 HTML、折叠块与分隔线仍保存为语义块，但点击左右留白或从内部退出时，
+   统一在块左/右缘显示整高竖光标。元素挂在书写层内，滚动时由合成器与块一起移动。 */
+.mica-block-edge-caret {
+  display: none;
+  position: absolute;
+  width: 1px;
+  min-height: 1px;
+  z-index: 45;
+  pointer-events: none;
+  background: #000;
+  animation: mica-caret-blink 1.1s steps(1) infinite;
+}
+.mica-block-edge-dom-anchor {
+  /* 结构选区需要一个 DOM 映射锚点，但它绝不能参与根节点的行盒计算。
+     inline-block 即使宽高为 0 也会生成匿名文本行，表现为块前/后凭空多出一整行。 */
+  position: absolute;
+  display: block;
+  width: 0;
+  height: 0;
+  line-height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+body.dark .mica-block-edge-caret { background: #fff; }
+.mica-block-delete-overlay {
+  display: none;
+  position: fixed;
+  box-sizing: border-box;
+  z-index: 44;
+  pointer-events: none;
+  border: 2px solid var(--mica-danger, #e53935);
+  border-radius: 6px;
+  background: rgba(229, 57, 53, 0.25);
+}
+.milkdown .ProseMirror.mica-block-edge-active { caret-color: transparent; }
+
+/* 选区完整覆盖语义块时将其作为整体描边，块内部不再叠一层浏览器文本选区。
+   表格的单元格内拖选仍走原生 selection，框选单元格仍走 selectedCell，两者不受这里影响。 */
+.milkdown .mica-search-match { background-color: var(--mica-search-match-bg); }
+.milkdown .cm-editor.mica-search-editing .cm-selectionBackground,
+.mica-source .cm-editor.mica-search-editing .cm-selectionBackground { background-color: transparent !important; }
+.milkdown .mica-search-current { background-color: var(--mica-search-current-bg); color: var(--mica-search-current-fg); }
+.milkdown .mica-document-selected-block {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 1px;
+  border-radius: 6px;
+}
+/* 全单元格选择与表格块选择使用同一外框，仍保留 CellSelection 的真实范围。 */
+.milkdown .mica-table-all-cells-selected {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 1px;
+  border-radius: var(--mica-table-radius, 0px);
+}
+.milkdown .mica-table-all-cells-selected .selectedCell::after { border: 0; }
+
+/* 原生菜单暂时拿走 WebView 焦点时保留 CM 选区；关闭后恢复普通失焦隐藏规则。 */
+.milkdown .cm-editor.mica-context-menu-open .cm-selectionBackground,
+.mica-source .cm-editor.mica-context-menu-open .cm-selectionBackground {
+  background-color: rgba(120, 120, 120, 0.3) !important;
+}
+.milkdown .mica-document-selected-block::selection,
+.milkdown .mica-document-selected-block *::selection {
+  color: inherit;
+  background: transparent;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mica-block-edge-caret { animation: none; }
+}
+
+/* ===== 图片（块级原子）=====
    显示 src 经宿主 img.mica.local 管道加载（见 imageNode.ts / EditorHostView）。基础显示：不超行宽、随窗口自适应
    （对标 Typora，永不出横向滚动条）；左中右对齐已支持，圆角/边框是二期。
-   节点是**行内 atom**（2026-06 最终定稿）：图前 = 段落 offset 0（图左侧）、图后 = offset 1（图右侧），与「点图左→
-   光标在前、点图右→光标在后」直觉一致；删空行走 PM 原生段落合并；独占一行靠 createEditor 的独占逻辑（图旁打字→另起一行）。
-   外层 .mica-image-wrap 是行内块（inline-block），居中靠父段落 text-align（图独占段时段落里只有图）。 */
+   图片/图册都直接参加通用块边界协议，不再由段落和图片专用伪光标模拟块。 */
 .milkdown .mica-image-wrap {
-  display: inline-block;
-  position: relative;          /* 给贴图竖线/选中描边/未来浮动条定位 */
+  display: block;
+  width: fit-content;
+  position: relative;
   max-width: 100%;             /* 不超文本列宽 */
+  margin-top: 0.6em;
+  margin-bottom: 0.6em;
+  margin-left: auto;
+  margin-right: auto;
   user-select: none;           /* 图非文本：禁原生选区，免被 ::selection 灰底罩成「变暗」（反馈 4） */
-  vertical-align: bottom;      /* 消除行内基线下的空隙 */
   border-radius: 2px;          /* 与 img 默认圆角一致；浮条改圆角时 NodeView 把实际值写进内联 style 覆盖。
                                   选中框/待删红框（outline/::after）靠它跟着圆（Chromium outline 随 border-radius 圆角）。 */
 }
+.milkdown .mica-image-wrap[data-align="left"] { margin-left: 0; margin-right: auto; }
+.milkdown .mica-image-wrap[data-align="right"] { margin-left: auto; margin-right: 0; }
 .milkdown img.mica-image {
   display: block;
   width: 100%;                 /* 填满外层 wrap：默认 wrap 收缩到图自然宽（= 自然尺寸，被下面 max-width 钉在行宽内）；
@@ -1006,8 +1532,14 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
   max-width: 100%;
   height: auto;
   box-sizing: border-box;
-  border-radius: 2px;          /* 圆角默认值（浮条设了 radius 时由内联 style 覆盖） */
+  border-radius: 0;            /* 普通 Markdown 图片默认直角；自定义圆角由内联 style 覆盖 */
 }
+.milkdown .mica-image-wrap.mica-image-deferred {
+  aspect-ratio: var(--mica-aspect, 1.5);
+  background: color-mix(in srgb, var(--mica-surface) 76%, transparent);
+}
+.milkdown .mica-image-wrap.mica-image-deferred > img,
+.milkdown .mica-image-wrap.mica-image-deferred > .mica-image-clip { visibility: hidden; }
 
 /* 裁剪（第三期，第四轮改「内层盒」）：NodeView 把放大的 img 包进内层 .mica-image-clip（overflow:hidden）裁到可视窗，
    收住超大绝对 img 的布局溢出（否则撑出文档产生横向滚动条）。竖线/光标伪元素挂外层 wrap、不被裁。内层盒/img 的定位
@@ -1021,19 +1553,22 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
      img width:100%/height:auto → 各图高 = 内宽/Σ宽高比（唯一解）。裁剪图按裁剪区比例。 */
 /* 容器 = 竖向堆叠多行（Option B：用户掌控的行）。每个 .mica-gallery-row 是一整行（nowrap+填满+等高）。 */
 .milkdown .mica-image-group {
-  display: inline-flex;        /* 行内 atom（活在段落里）；width:100% 占满整行 → 视觉等同块级，但保留行内的光标语义 */
-  flex-direction: column;      /* 多行竖向堆叠 */
+  display: block;              /* 根必须是普通块盒：原生列表 marker 才按块顶部定位，而不是取 flex 末行基线 */
   width: 100%;
   user-select: none;          /* 图册整块非文本：禁原生选区，免被 ::selection 灰底罩成「变暗」（反馈 4） */
   box-sizing: border-box;
-  vertical-align: top;         /* 行内基线对齐：顶对齐、消除下方空隙 */
-  gap: 6px;                    /* 行间距 */
-  padding: 6px;                /* 内边距：留出可点到容器的空白条（点这里=选中容器，不会落到某张图上） */
-  background: var(--mica-image-group-bg); /* Fluent 云母基色（≈窗口色），像浮在白页上的材质卡片 */
-  border: 1px solid var(--mica-image-group-border, rgba(127, 127, 127, 0.28));
-  border-radius: 8px;
+  margin: 0.6em 0;
+  padding: 8px;                /* 内边距同时是可点击的容器留白，不与子图命中冲突 */
+  background: var(--mica-image-group-bg);
+  border: 1px solid var(--mica-image-group-border);
+  border-radius: 10px;
   position: relative;
   cursor: default;
+  box-shadow: inset 0 1px rgba(255, 255, 255, 0.12);
+  transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+.milkdown .mica-image-group:hover {
+  border-color: color-mix(in srgb, var(--mica-image-group-border) 65%, var(--mica-fg) 35%);
 }
 /* 隐藏框线选项（data-frameless）：去掉边框/底色/内边距，纯靠 gap 分隔 */
 .milkdown .mica-image-group[data-frameless] { background: transparent; border-color: transparent; padding: 0; }
@@ -1042,10 +1577,11 @@ body.first-line-indent .milkdown .ProseMirror > ol { margin-left: 1em; }
   display: flex;
   flex-wrap: nowrap;
   align-items: flex-start;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
 }
+.milkdown .mica-gallery-row + .mica-gallery-row { margin-top: 8px; }
 .milkdown .mica-gallery-row > .mica-image-wrap {
   flex: 1 1 0;        /* 基准 0、可增可缩；实际增量由内联 flex-grow=宽高比 覆盖（image NodeView 加载后设） */
   min-width: 0;       /* 允许被 flex 压缩 */
@@ -1103,15 +1639,16 @@ body.dark .milkdown .mica-gallery-bar {
 .milkdown .mica-gallery-bar-sep { width: 1px; align-self: stretch; margin: 3px 2px; background: rgba(127, 127, 127, 0.3); }
 /* 选中**整个容器**（点了内边距/图间空白）：强调色描边「框本身」+ 极淡强调底色 → 一眼是「容器被选中」，而非
    「每张图都被选中」（用户实测 bug2）。**有激活子图时（.mica-has-active）不画**——那时只高亮被点的那张图。 */
-.milkdown .mica-image-group.ProseMirror-selectednode:not(.mica-has-active):not(.mica-pending-delete) {
+.milkdown .mica-image-group.ProseMirror-selectednode:not(.mica-has-active):not(.mica-pending-delete):not(.mica-block-pending-delete) {
   border-color: var(--mica-accent, var(--mica-link));
   box-shadow: 0 0 0 1px var(--mica-accent, var(--mica-link));
   background: color-mix(in srgb, var(--mica-accent, var(--mica-link)) 8%, transparent);
 }
 /* 选中**容器内某一张图**：该图蓝色描边（与独立图选中同语言）。 */
-.milkdown .mica-image-group .mica-image-wrap.mica-img-active {
-  outline: 2px solid var(--mica-accent, var(--mica-link));
-  outline-offset: 1px;
+.milkdown .mica-image-group .mica-image-wrap.mica-img-active:not(.mica-pending-delete) {
+  /* box-shadow 按圆角盒绘制，裁剪和实时调圆角时均跟随可见边缘。 */
+  outline: none;
+  box-shadow: 0 0 0 2px var(--mica-accent, var(--mica-link));
 }
 /* 组内拖拽重排：落点指示线（一条竖线，绝对定位在容器内，dom 已 position:relative）。 */
 .milkdown .mica-image-group .mica-group-drop-indicator {
@@ -1137,81 +1674,118 @@ body.dark .milkdown .mica-gallery-bar {
   pointer-events: none;
   z-index: 3;
 }
-/* 拖图进「空图册」的落点提示：空册无行内容、画不了竖线，故整块高亮（强调色描边 + 淡底，与「容器选中」同语言），
-   示意「松手放进这个图册」。class 由 imageDrag 的 showEmptyGalleryDropInto 加/清。 */
-.milkdown .mica-image-group.mica-gallery-drop-into {
-  border-color: var(--mica-accent, var(--mica-link));
-  box-shadow: 0 0 0 1px var(--mica-accent, var(--mica-link));
-  background: color-mix(in srgb, var(--mica-accent, var(--mica-link)) 12%, transparent);
-}
-/* 拖拽中（imageDrag）：全局禁选 + grabbing 光标；被拖那张图半透明（独立图/组内图共用）。 */
+/* 图册内部拖拽：全局禁选 + grabbing 光标；被拖的子图半透明。 */
 body.mica-image-dragging,
 body.mica-image-dragging * { cursor: grabbing !important; user-select: none !important; }
 .milkdown .mica-image-wrap.mica-img-dragging { opacity: 0.4; }
-/* 拖到文档落点的占位条（widget decoration，插进文档流）：一条虚线高亮带，自然把下方内容往下推、明确示意落点
-   （反馈 3）。in-flow → 不必处理 body 的 CSS zoom 坐标换算，且能落到任意嵌套深度（列表项之间）。出现时做高度淡入动画（反馈 6）。 */
-.milkdown .mica-image-drop-spacer {
-  display: block;
-  height: 22px;
-  margin: 3px 0;
-  border-radius: 6px;
-  border: 1.5px dashed var(--mica-accent, var(--mica-link));
-  background: color-mix(in srgb, var(--mica-accent, var(--mica-link)) 12%, transparent);
-  pointer-events: none;
-  box-sizing: border-box;
-  animation: mica-drop-spacer-in 0.13s ease;
-}
-@keyframes mica-drop-spacer-in { from { height: 0; opacity: 0; margin: 0; } to { height: 22px; opacity: 1; } }
-/* 落点淡入（反馈 6）：刚落下的那张图淡入。只动 opacity（避免与翻转 transform 打架）。 */
-.milkdown .mica-image-wrap.mica-just-dropped { animation: mica-image-drop-in 0.2s ease; }
-@keyframes mica-image-drop-in { from { opacity: 0.2; } to { opacity: 1; } }
-/* 空图册占位：两个并列 WinUI3 风按钮（从文件 / 从剪贴板），整体在容器内居中（见 :has 规则）。 */
+/* 空图册占位：用明确的空状态层级承载图标、说明和操作，不再让两个按钮孤零零贴在左上角。 */
 .milkdown .mica-image-group-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  box-sizing: border-box;
+  gap: 6px;
+  padding: 8px;
+  text-align: center;
+  user-select: none;
+}
+/* 图册根平时必须保持 block 以兼容列表 marker；只有空状态改为 flex，真正让占位内容居中。 */
+.milkdown .mica-image-group:has(.mica-image-group-empty) {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  min-height: 168px;
+  padding: 22px;
+  background:
+    radial-gradient(circle at 50% 0,
+      color-mix(in srgb, var(--mica-accent, var(--mica-link)) 8%, transparent),
+      transparent 62%),
+    var(--mica-image-group-bg);
+}
+.milkdown .mica-image-group-empty-visual {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  padding: 6px;
-  user-select: none;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 2px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--mica-accent, var(--mica-link)) 11%, transparent);
+  color: var(--mica-accent, var(--mica-link));
 }
-/* 含占位时整个容器居中、给点高度（否则贴边、太矮）。 */
-.milkdown .mica-image-group:has(.mica-image-group-empty) {
-  justify-content: center;
+.milkdown .mica-image-group-empty-visual svg { width: 22px; height: 22px; }
+.milkdown .mica-image-group-empty-title {
+  color: var(--mica-fg);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.milkdown .mica-image-group-empty-hint {
+  max-width: 30em;
+  color: var(--mica-fg-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.milkdown .mica-image-group-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  min-height: 76px;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
 }
 .milkdown .mica-image-group-empty-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 7px;
-  padding: 7px 16px;
-  /* WinUI3 标准按钮：微底色 + 1px 实线描边 + 4px 圆角；底部一道更深的边模拟 Fluent 立体感。 */
-  border: 1px solid var(--mica-image-group-border, rgba(127, 127, 127, 0.35));
-  border-bottom-color: rgba(127, 127, 127, 0.5);
+  min-height: 32px;
+  box-sizing: border-box;
+  padding: 5px 14px;
+  border: 1px solid color-mix(in srgb, var(--mica-image-group-border) 72%, var(--mica-fg) 28%);
   border-radius: 4px;
-  background: color-mix(in srgb, var(--mica-text, #888) 5%, transparent);
-  color: var(--mica-text, inherit);
+  background: color-mix(in srgb, var(--mica-surface) 94%, var(--mica-fg) 6%);
+  color: var(--mica-fg);
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.05);
   font-size: 13px;
   font-family: inherit;
   cursor: pointer;
-  transition: background 0.1s ease, border-color 0.1s ease;
+  transition: background 100ms ease, border-color 100ms ease, transform 60ms ease;
 }
 .milkdown .mica-image-group-empty-btn:hover {
-  background: color-mix(in srgb, var(--mica-text, #888) 9%, transparent);
-  border-color: rgba(127, 127, 127, 0.5);
+  background: color-mix(in srgb, var(--mica-surface) 88%, var(--mica-fg) 12%);
+  border-color: color-mix(in srgb, var(--mica-image-group-border) 50%, var(--mica-fg) 50%);
 }
 .milkdown .mica-image-group-empty-btn:active {
-  background: color-mix(in srgb, var(--mica-text, #888) 4%, transparent);
-  color: var(--mica-text-secondary, rgba(127, 127, 127, 0.9));
+  transform: translateY(1px);
+  background: color-mix(in srgb, var(--mica-surface) 96%, var(--mica-fg) 4%);
+}
+.milkdown .mica-image-group-empty-btn.mica-primary {
+  border-color: var(--mica-accent, var(--mica-link));
+  background: var(--mica-accent, var(--mica-link));
+  color: white;
+}
+.milkdown .mica-image-group-empty-btn.mica-primary:hover {
+  border-color: color-mix(in srgb, var(--mica-accent, var(--mica-link)) 88%, black);
+  background: color-mix(in srgb, var(--mica-accent, var(--mica-link)) 88%, black);
+}
+.milkdown .mica-image-group-empty-btn:focus-visible {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 2px;
 }
 .milkdown .mica-image-group-empty-icon { display: inline-flex; opacity: 0.85; }
 /* 二次确认删除：整个容器待删 → 与图片一致的红框 + 半透明红覆盖（不要叠选中蓝框/蓝底，见上面 :not(.mica-pending-delete)）。
    class 由 imageDeletePlugin 经 PM 应用到 NodeView dom。红覆盖用 ::after（与 .mica-image-wrap.mica-pending-delete 同款）。 */
-.milkdown .mica-image-group.mica-pending-delete {
+.milkdown .mica-image-group.mica-pending-delete,
+.milkdown .mica-image-group.mica-block-pending-delete {
   outline: 2px solid var(--mica-danger, #e53935);
   outline-offset: 1px;
 }
-.milkdown .mica-image-group.mica-pending-delete::after {
+.milkdown .mica-image-group.mica-pending-delete::after,
+.milkdown .mica-image-group.mica-block-pending-delete::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -1226,61 +1800,34 @@ body.mica-image-dragging * { cursor: grabbing !important; user-select: none !imp
   outline: 2px solid var(--mica-danger, #e53935);
 }
 
-/* 图独占一段时居中（段落里只有图）；data-align 左/右覆盖。表格不是 <p>，不受影响。 */
-.milkdown .ProseMirror p:has(> .mica-image-wrap) { text-align: center; }
-.milkdown .ProseMirror p:has(> .mica-image-wrap[data-align="left"])  { text-align: left; }
-.milkdown .ProseMirror p:has(> .mica-image-wrap[data-align="right"]) { text-align: right; }
-/* 满宽行内图/图片组后 PM 会插一个 trailingBreak <br> 另起一行 → 幻影空行；这类段落里的 trailingBreak 一律隐藏。 */
-.milkdown .ProseMirror p:has(> .mica-image-wrap) > br.ProseMirror-trailingBreak,
-.milkdown .ProseMirror p:has(> .mica-image-group) > br.ProseMirror-trailingBreak { display: none; }
-/* 首行缩进开启时，图片/图片组段落不缩进（否则被右推）。 */
-body.first-line-indent .milkdown .ProseMirror > p:has(> .mica-image-wrap),
-body.first-line-indent .milkdown .ProseMirror > p:has(> .mica-image-group) { text-indent: 0; }
 /* 锚点 chip 段落（块级 <div id> 拆出的行内锚点，单独占顶层段落）不首行缩进——锚点是「标识」不是正文，
    被 text-indent:2em 右推会很怪（用户反复反馈：和图片段落同一类问题，照图片 :has() 排除法处理）。
    chip 作首子（纯锚点行 / 锚点+后随文字行）才命中，正文里夹个 <u>/<sup> 的普通段落不受影响。 */
-body.first-line-indent .milkdown .ProseMirror > p:has(> .mica-anchor-host:first-child) { text-indent: 0; }
+body.first-line-indent .milkdown .ProseMirror > p:has(> .mica-anchor-line-start) { text-indent: 0; }
 
-/* 贴图竖线（光标可见）：光标在图前/图后时 imageCaretPlugin 给图打 mica-caret-before/after，在图左/右缘画整高竖线。
-   原生 caret 只有文字高、贴高图底角几乎看不见，故自绘并把原生 caret 透明掉。浅描边保证压在深色图上也看得见。 */
-.milkdown .mica-image-wrap.mica-caret-before::before,
-.milkdown .mica-image-wrap.mica-caret-after::after,
-.milkdown .mica-image-group.mica-caret-before::before,
-.milkdown .mica-image-group.mica-caret-after::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: var(--mica-text, currentColor);
-  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.55);
-  animation: mica-caret-blink 1.1s steps(1) infinite;
-  pointer-events: none;
-  z-index: 1; /* 压在图上：裁剪图的 img 是绝对定位（positioned），不抬 z-index 会盖住竖线伪元素 */
-}
-.milkdown .mica-image-wrap.mica-caret-before::before,
-.milkdown .mica-image-group.mica-caret-before::before { left: 0; }
-.milkdown .mica-image-wrap.mica-caret-after::after,
-.milkdown .mica-image-group.mica-caret-after::after  { right: 0; }
-.milkdown .ProseMirror:has(.mica-caret-before),
-.milkdown .ProseMirror:has(.mica-caret-after) { caret-color: transparent; }
-@keyframes mica-caret-blink { 0%, 49% { opacity: 1; } 50%, 99% { opacity: 0; } 100% { opacity: 1; } }
-
-/* 选中图片 = 系统主题色（蓝）描边：图后退格/图前 Del 经 PM 选中 → ProseMirror-selectednode；Ctrl+A 全选时由
-   mica-selected 标记命中（见 createEditor.ts），保证整宽全选也能看到图被选中。 */
-.milkdown .mica-image-wrap.ProseMirror-selectednode,
-.milkdown .mica-image-wrap.mica-selected {
+/* 单独选图由 ProseMirror-selectednode 描边；范围选区和 Ctrl+A 由通用
+   .mica-document-selected-block 覆盖，不再维护图片专用选区插件。 */
+.milkdown .mica-image-block.ProseMirror-selectednode:not(.mica-pending-delete):not(.mica-block-pending-delete) {
   outline: 2px solid var(--mica-accent, var(--mica-link));
   outline-offset: 1px;
 }
 
+/* NodeSelection 的原生 DOM 光标实际锚定在相邻可编辑位置。图片/图册选中时只显示节点框，
+   隐藏这根可能落进下一段或下一张表格的浏览器光标；左右块边界仍由 BlockEdgeSelection 自绘。 */
+.milkdown .ProseMirror:has(.mica-image-block.ProseMirror-selectednode),
+.milkdown .ProseMirror:has(.mica-image-group.ProseMirror-selectednode) {
+  caret-color: transparent;
+}
+
 /* 二次确认删除（设置开启时）：第一次按 Backspace/Del 把图标成「待删」——红框 + 半透明红覆盖，
    再按一次才删（见 createEditor.ts handleImageDelete）。 */
-.milkdown .mica-image-wrap.mica-pending-delete {
+.milkdown .mica-image-wrap.mica-pending-delete,
+.milkdown .mica-image-wrap.mica-block-pending-delete {
   outline: 2px solid var(--mica-danger, #e53935);
   outline-offset: 1px;
 }
-.milkdown .mica-image-wrap.mica-pending-delete::after {
+.milkdown .mica-image-wrap.mica-pending-delete::after,
+.milkdown .mica-image-wrap.mica-block-pending-delete::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -1307,20 +1854,28 @@ body.first-line-indent .milkdown .ProseMirror > p:has(> .mica-anchor-host:first-
   100% { opacity: 0; }
 }
 
-/* ===== 通用 HTML 节点（mica_html_block / mica_html_inline，见 htmlNode.ts）=====
-   渲染态：像普通网页一样自然显示，**不加块级选中框**（用户要求 #8）。单击 → 原地展开 CM6 行内原码编辑器。 */
+/* ===== 通用 HTML（块节点 + 行内真实源码，见 htmlNode.ts / inlineSource.ts）===== */
 .mica-html-block {
   position: relative;
   margin: 0.5em 0;
+  /* 编辑器根必须是 pre-wrap，但 HTML 预览源码中的格式化换行不能因此成为可见空行。
+     <pre> 等真正需要保留空白的 HTML 元素仍由浏览器自己的 white-space 规则接管。 */
+  white-space: normal;
 }
 /* 块内元素去掉首尾外边距塌陷（让 <p align> 等贴合块边）。 */
 .mica-html-block > :first-child { margin-top: 0; }
 .mica-html-block > :last-child { margin-bottom: 0; }
-/* 行内 HTML：随文流、不破坏行高，让 <kbd>/<sub>/<sup>/<mark> 等保持原生表现。 */
-.mica-html-inline { cursor: text; }
+/* 浏览器默认会给 p 留上下段落 margin；块 HTML 源码里的单换行不应因此额外变成一行空白。
+   :where 保持零特异性，用户在 style 中显式设置 margin 时仍以用户样式为准。 */
+.mica-html-block > :where(p) { margin-block: 0; }
+/* 行内 HTML：真实源码由 PM 持有，这里只是 decoration 预览。 */
+.mica-html-inline {
+  cursor: text;
+  display: inline;
+  vertical-align: baseline;
+}
 .mica-html-block { cursor: text; }
-/* 渲染态**完全不加选中框**（用户 #3）：只有源码编辑时才显框。同时禁掉点击时浏览器把整块文字选蓝
-   （atom 内容是只读 DOM，点一下会被原生 selection 全选）。编辑态再恢复可选。 */
+/* 预览 DOM 不参与浏览器原生选区；单击后由 PM 光标进入真实源码。 */
 .mica-html-block,
 .mica-html-inline {
   user-select: none;
@@ -1337,20 +1892,25 @@ body.first-line-indent .milkdown .ProseMirror > p:has(> .mica-anchor-host:first-
 .mica-anchor {
   position: relative;                /* 悬浮框 ::after 的定位基准 */
   display: inline-flex;
-  align-items: center;
+  /* 由文字参与基线对齐，避免第一个 SVG 把整个药丸的基线推低。 */
+  align-items: baseline;
   gap: 2px;
-  padding: 0 7px 0 6px;
+  box-sizing: border-box;
+  height: 1em;
+  padding: 0 6px;
   border-radius: 999px;
-  font-size: 0.82em;
-  line-height: 1.5;
-  min-height: 1.5em;                 /* 无内文(只图标)时也保持与有内文 chip 同高（否则只 12px 图标撑、偏矮，用户报） */
+  font-size: inherit;
+  line-height: 1;
+  /* 与正文共用字号和文字基线，背景高度取正文的一个字高。 */
   vertical-align: baseline;
-  background: var(--mica-anchor-bg, rgba(127, 127, 140, 0.16));
+  text-indent: 0;
+  font-family: inherit;
+  background: var(--mica-anchor-bg, rgba(127, 127, 140, 0.10));
   color: var(--mica-fg-muted);
   cursor: pointer;
 }
 .mica-anchor:hover {
-  background: var(--mica-anchor-bg-hover, rgba(127, 127, 140, 0.28));
+  background: var(--mica-anchor-bg-hover, rgba(127, 127, 140, 0.18));
   color: var(--mica-fg);
 }
 /* 悬浮显示 #id 的自绘小框（亚克力风，复用 --mica-acrylic-*；非原生 tooltip）。data-anchor-id 由 renderAnchor 写。 */
@@ -1360,9 +1920,10 @@ body.first-line-indent .milkdown .ProseMirror > p:has(> .mica-anchor-host:first-
   left: 0; bottom: calc(100% + 5px);
   padding: 3px 9px;
   border-radius: var(--mica-acrylic-radius, 8px);
-  font-family: var(--mica-font-mono);
+  font-family: var(--mica-font-body);
   font-size: 0.92em;
   line-height: 1.4;
+  text-indent: 0;
   white-space: nowrap;
   color: var(--mica-fg);
   background: var(--mica-acrylic-bg);
@@ -1374,53 +1935,147 @@ body.first-line-indent .milkdown .ProseMirror > p:has(> .mica-anchor-host:first-
   z-index: 60;
 }
 /* 图标紧贴文字：svg 块级去基线空隙、容器零宽贴合，避免「图标和文字间空白过大」（用户 #3）。 */
-.mica-anchor-icon { display: inline-flex; align-items: center; color: var(--mica-accent); }
-.mica-anchor-icon svg { display: block; }
-.mica-anchor-label { font-family: var(--mica-font-mono); white-space: nowrap; }
-/* 无内文的锚点＝只一个船锚图标：对称内边距、去 gap，别留空标签的偏移。 */
-.mica-anchor-empty { gap: 0; padding: 0 6px; }
-/* 渲染态平时不加框（用户 #3）；但**被选中时**（NodeSelection＝删除前的两步选中 / Backspace 选中块）
-   要显示「待删红框」——与图片删除特效一致（`--mica-danger` + 半透明红底），让用户看清要删的是哪个块
-   （用户 #4：「被删除时用红色框呀，和图片特效一样」）。`:not(.mica-html-editing)`：进入原码编辑时不叠这个框，
-   否则选中框 + 编辑框 = 双重框（用户 #4：点已选中的块进编辑出现双框）。 */
-.mica-html-block.ProseMirror-selectednode:not(.mica-html-editing),
-.mica-html-inline.ProseMirror-selectednode:not(.mica-html-editing) {
-  outline: 2px solid var(--mica-danger, #e53935);
-  outline-offset: 1px;
-  border-radius: 3px;
-  background: rgba(229, 57, 53, 0.18);
+.mica-anchor-icon { display: inline-flex; align-self: center; align-items: center; color: var(--mica-accent); }
+.mica-anchor-icon svg { display: block; width: 0.8em; height: 0.8em; }
+/* 标签字号始终比所在正文小 2px；外层背景仍保留正文的字高。 */
+.mica-anchor-label { font-family: inherit; font-size: max(1px, calc(1em - 2px)); line-height: 1; text-indent: 0; white-space: nowrap; }
+/* 无内文的锚点＝严格正圆：宽高相同、零内边距，船锚位于圆心。 */
+.mica-anchor-empty {
+  width: 1em;
+  min-width: 1em;
+  gap: 0;
+  padding: 0;
+  border-radius: 50%;
+  justify-content: center;
 }
-/* 编辑态：CM6 行内原码框，亚克力风字段底，与源码模式同款观感。 */
+/* 普通 NodeSelection 只显示强调色选中框；真正进入二次删除状态后，统一删除遮罩再改成危险色。 */
+.milkdown .mica-math-block.ProseMirror-selectednode:not(.is-editing):not(.mica-block-pending-delete),
+.mica-details.ProseMirror-selectednode:not(.mica-block-pending-delete),
+.milkdown .mica-table-scroll.ProseMirror-selectednode:not(.mica-block-pending-delete),
+.milkdown hr.ProseMirror-selectednode:not(.mica-block-pending-delete) {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 1px;
+  border-radius: 6px;
+}
+/* HTML 的删除态由 fixed 浮层按节点 rect 在盒内画 2px 边框；选中态也使用同一几何边界，
+   避免 outline + offset 比删除框向外多出一圈。 */
+.mica-html-block:is(.ProseMirror-selectednode, .mica-document-selected-block):not(.mica-html-editing):not(.mica-block-pending-delete) {
+  position: relative;
+  z-index: 1;
+  outline: none;
+  border-radius: 6px;
+  box-shadow: none;
+}
+.mica-html-block:is(.ProseMirror-selectednode, .mica-document-selected-block):not(.mica-html-editing):not(.mica-block-pending-delete)::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2147483647;
+  box-sizing: border-box;
+  border: 2px solid var(--mica-accent, var(--mica-link));
+  border-radius: inherit;
+  pointer-events: none;
+}
+.milkdown .mica-math-block.ProseMirror-selectednode:not(.is-editing),
+.mica-details.ProseMirror-selectednode,
+.milkdown .mica-table-scroll.ProseMirror-selectednode {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.mica-details.ProseMirror-selectednode::selection,
+.mica-details.ProseMirror-selectednode *::selection,
+.milkdown .mica-table-scroll.ProseMirror-selectednode::selection,
+.milkdown .mica-table-scroll.ProseMirror-selectednode *::selection {
+  color: inherit;
+  background: transparent;
+}
+.milkdown .mica-table-scroll.ProseMirror-selectednode:not(.mica-block-pending-delete) {
+  border-radius: var(--mica-table-radius, 0px);
+}
+/* 块级 HTML 编辑态：根节点不再承担选中框，内部卡片统一承载工具栏、源码区与焦点样式。 */
 .mica-html-editing {
   display: block;
   box-sizing: border-box;
-  padding: 6px 9px;
-  border: 1px solid var(--mica-accent);
-  border-radius: 6px;
-  background: var(--mica-acrylic-field-bg);
+  margin: 0.6em 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
   font-size: calc(var(--mica-font-size) - 1px);
-  /* 关键（用户 #1 真凶）：首行缩进 `text-indent:2em` 是**可继承属性**，会渗进 CM 的 .cm-content(display:block)
-     把框内原码文字右推 ~32px → 看着就是「编辑框前半部分一大片空白」。这里清零，框内文字贴左。 */
   text-indent: 0;
-}
-.mica-html-block.mica-html-editing { margin: 0.5em 0; }
-/* 行内编辑态：行内块，宽度自适应内容、不撑满整行（min-width 收小，避免短标签前面一大片空）。 */
-span.mica-html-editing {
-  display: inline-block;
-  min-width: 2ch;
-  padding: 1px 5px;
-  vertical-align: middle;
   user-select: text;
   -webkit-user-select: text;
 }
-.mica-html-editing .cm-editor { background: transparent; }
-.mica-html-editing .cm-scroller { overflow: visible; }
-/* 防御：个别真机环境报告过「行内原码框左侧出现一大片空白、内容右移」，dev 预览（含 zoom 1.25）始终复现不出、
-   editor.css 里也无泄漏到 .cm-* 的规则。这里强制 CM 内容贴左、不 flex 撑宽、缩小行内边距，作为兜底，
-   万一是某环境的 flex 对齐/宽度怪癖也能压住。根因待真机单独排查（见 docs/编辑器实现笔记.md）。 */
-.mica-html-editing .cm-scroller { justify-content: flex-start; }
-.mica-html-editing .cm-content { flex-grow: 0; }
+.mica-html-editor-card {
+  overflow: hidden;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  border-radius: 8px;
+  background: var(--mica-surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+.mica-html-editor-toolbar {
+  display: flex;
+  align-items: center;
+  min-height: 30px;
+  box-sizing: border-box;
+  padding: 2px 6px 2px 10px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+  color: var(--mica-fg-muted);
+  font-family: var(--mica-font-body);
+  font-size: 0.78em;
+}
+.mica-html-editor-title { margin-right: auto; }
+.mica-html-editor-done {
+  min-width: 48px;
+  height: 26px;
+  border: 0;
+  border-radius: 4px;
+  padding: 0 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.mica-html-editor-done:hover { background: rgba(128, 128, 128, 0.12); }
+.mica-html-editor-source {
+  padding: 9px 11px;
+  background: color-mix(in srgb, var(--mica-surface) 94%, var(--mica-fg) 6%);
+}
+.mica-html-editing .cm-editor { width: 100%; background: transparent; }
+.mica-html-editing .cm-scroller {
+  overflow: visible;
+  justify-content: flex-start;
+}
+.mica-html-editing .cm-content {
+  min-width: 0;
+  flex-grow: 1;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
 .mica-html-editing .cm-line { padding-left: 2px; }
+.mica-html-invalid-card {
+  display: grid;
+  gap: 6px;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--mica-danger, #e53935) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--mica-danger, #e53935) 7%, var(--mica-surface));
+  color: var(--mica-fg);
+}
+.mica-html-invalid-card strong {
+  color: var(--mica-danger, #e53935);
+  font-family: var(--mica-font-body);
+  font-size: 0.86em;
+}
+.mica-html-invalid-card pre {
+  margin: 0;
+  overflow: auto;
+  color: var(--mica-fg);
+  font-family: var(--mica-font-mono);
+  font-size: 0.9em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 /* 折叠标题可点（原生 <details>），手型提示「点这里展开/收起」。 */
 .mica-html-block summary { cursor: pointer; }
 
@@ -1448,7 +2103,7 @@ span.mica-html-editing {
   left: 7px;
   /* 对齐第一行文字中心（不再用 50% 居中整个 summary 框——框含空正文时会偏下，用户 #4）。
      summary padding-top 4px + 半行高(0.75em) = 行中心；三角半高 4px 与 padding 抵消 → top:0.75em。 */
-  top: 0.75em;
+  top: calc(0.75em + 1px);
   width: 0; height: 0;
   border-left: 5px solid var(--mica-fg-muted);
   border-top: 4px solid transparent;
@@ -1477,3 +2132,191 @@ body.first-line-indent .milkdown .ProseMirror .mica-details > p { text-indent: 0
 body.mica-mod-held .ProseMirror a,
 body.mica-mod-held .mica-html-block a,
 body.mica-mod-held .mica-html-inline a { cursor: pointer; }
+
+/* ===== 统一语义块标题与显式整块选择 ===== */
+.mica-block-toolbar,
+.milkdown .milkdown-code-block .tools,
+.milkdown .milkdown-code-block .tools *,
+.milkdown .mica-math-toolbar,
+.milkdown .mica-math-toolbar *,
+.mica-html-editor-toolbar,
+.mica-html-editor-toolbar * {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* HTML 预览就是用户写出的 HTML，不再套 Mica 卡片或标题栏。源码编辑态仍使用编辑卡片。 */
+.mica-html-block:not(.mica-html-editing) {
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.mica-html-preview-body { min-width: 0; }
+.mica-html-block > .mica-html-preview-body > :first-child { margin-top: 0; }
+.mica-html-block > .mica-html-preview-body > :last-child { margin-bottom: 0; }
+.mica-html-block.mica-html-editing.ProseMirror-selectednode .mica-html-editor-card {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 1px;
+}
+
+/* 折叠块自身就是语义块，不再增加一层标题外壳；内部块与正文使用同一左边界。 */
+.mica-details > :not(summary) { margin-left: 0; }
+.mica-details.ProseMirror-selectednode:not(.mica-block-pending-delete) {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 1px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.mica-details.ProseMirror-selectednode::selection,
+.mica-details.ProseMirror-selectednode *::selection {
+  color: inherit;
+  background: transparent;
+}
+
+/* 表格不再承载题注，滚动容器与表格都保留完整四角。 */
+.milkdown .mica-table-scroll {
+  border-radius: var(--mica-table-radius, 0px);
+  overflow-x: auto;
+  overflow-y: visible;
+}
+.milkdown .mica-table-scroll > table {
+  margin-top: 0;
+  margin-bottom: 0;
+  border-radius: var(--mica-table-radius, 0px) !important;
+}
+
+/* 图片节点的正文几何与选中/删除反馈。 */
+.milkdown .mica-image-block {
+  display: block;
+  position: relative;
+  max-width: 100%;
+  margin-top: 0.6em;
+  margin-bottom: 0.6em;
+  margin-left: auto;
+  margin-right: auto;
+  border-radius: 6px;
+}
+.milkdown .mica-image-block[data-align="left"] { margin-left: 0; margin-right: auto; }
+.milkdown .mica-image-block[data-align="right"] { margin-left: auto; margin-right: 0; }
+.milkdown .mica-image-block > .mica-image-wrap { max-width: 100%; }
+.milkdown .mica-image-block.ProseMirror-selectednode:not(.mica-block-pending-delete) {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 1px;
+}
+.milkdown .mica-image-block.mica-pending-delete,
+.milkdown .mica-image-block.mica-block-pending-delete {
+  outline: 2px solid var(--mica-danger, #e53935);
+  outline-offset: 0;
+  border-radius: 6px;
+}
+.milkdown .mica-image-block.mica-pending-delete::after,
+.milkdown .mica-image-block.mica-block-pending-delete::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: rgba(229, 57, 53, 0.25);
+  pointer-events: none;
+}
+
+/* 显式整块选择只画外框，不允许浏览器同时选中内部按钮、表格文字或折叠正文。 */
+.milkdown .mica-table-scroll.ProseMirror-selectednode,
+.milkdown .mica-table-scroll.ProseMirror-selectednode *,
+.milkdown .mica-math-block.ProseMirror-selectednode,
+.milkdown .mica-math-block.ProseMirror-selectednode *,
+.milkdown .milkdown-code-block.ProseMirror-selectednode,
+.milkdown .milkdown-code-block.ProseMirror-selectednode *,
+.mica-html-block.ProseMirror-selectednode,
+.mica-html-block.ProseMirror-selectednode *,
+.mica-details.ProseMirror-selectednode,
+.mica-details.ProseMirror-selectednode * {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.milkdown .milkdown-code-block.ProseMirror-selectednode:not(.mica-block-pending-delete) {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 1px;
+  border-radius: 6px;
+}
+.milkdown .mica-math-block.is-editing.ProseMirror-selectednode {
+  outline: none;
+}
+.milkdown .mica-math-block.is-editing.ProseMirror-selectednode .mica-math-editor-card {
+  outline: 2px solid var(--mica-accent, var(--mica-link));
+  outline-offset: 1px;
+}
+.mica-block-toolbar::selection,
+.mica-block-toolbar *::selection,
+.milkdown .milkdown-code-block .tools::selection,
+.milkdown .milkdown-code-block .tools *::selection,
+.milkdown .mica-math-toolbar::selection,
+.milkdown .mica-math-toolbar *::selection,
+.mica-html-editor-toolbar::selection,
+.mica-html-editor-toolbar *::selection {
+  color: inherit;
+  background: transparent;
+}
+
+/* 查找使用不改变 DOM 的文本绘制层，保持行内代码连续外框。 */
+::highlight(mica-search) { background-color: var(--mica-search-match-bg); }
+::highlight(mica-search-current) { background-color: var(--mica-search-current-bg); color: var(--mica-search-current-fg); }
+
+/* 查找配色：普通命中为浅绿，当前命中为明亮但不荧光的绿色；白字保持清晰。 */
+:root {
+  --mica-search-match-bg: rgba(46, 156, 99, 0.20);
+  --mica-search-current-bg: #258453;
+  --mica-search-current-fg: #ffffff;
+}
+
+/* 单元格框独立于表格样式，三线表也保留圆角；不覆盖文字。 */
+.mica-cell-selection-outline { position: fixed; pointer-events: none; z-index: 20; box-sizing: border-box; border: 2px solid var(--mica-accent, var(--mica-link)); border-radius: 6px; }
+
+/* 全表单元格与块范围共用外框；选区圆角不继承三线表的零圆角。 */
+.milkdown .mica-table-scroll:is(.mica-document-selected-block, .ProseMirror-selectednode):not(.mica-block-pending-delete) {
+  border-radius: 6px;
+}
+
+/* 表格横向滚动条：显式恢复 auto，避免继承标准 scrollbar-color 后 Chromium 忽略细尺寸。 */
+.milkdown .mica-table-scroll { scrollbar-width: auto; scrollbar-color: auto; }
+.milkdown .mica-table-scroll::-webkit-scrollbar { height: 5px; }
+.milkdown .mica-table-scroll::-webkit-scrollbar-thumb {
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background-clip: padding-box;
+}
+.milkdown .mica-table-scroll::-webkit-scrollbar-button:horizontal:single-button {
+  display: block;
+  width: 6px;
+  height: 5px;
+  background: center / 4px 4px no-repeat;
+}
+.milkdown .mica-table-scroll::-webkit-scrollbar-button:horizontal:single-button:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4'%3E%3Cpath d='M3 0L0 2L3 4Z' fill='%23888888'/%3E%3C/svg%3E");
+}
+.milkdown .mica-table-scroll::-webkit-scrollbar-button:horizontal:single-button:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 4'%3E%3Cpath d='M1 0L4 2L1 4Z' fill='%23888888'/%3E%3C/svg%3E");
+}
+
+/* 滚动条使用箭头，只有单元格正文继续使用文本光标。 */
+.milkdown .mica-table-scroll { cursor: default; }
+.milkdown .mica-table-scroll :is(td, th) { cursor: text; }
+.milkdown .mica-table-scroll::-webkit-scrollbar,
+.milkdown .mica-table-scroll::-webkit-scrollbar-thumb,
+.milkdown .mica-table-scroll::-webkit-scrollbar-button { cursor: default; }
+
+.milkdown .mica-image-group-empty-btn { font-size: 14px; }
+/* CM 会在焦点变化时重写根 class；菜单状态挂在稳定父容器。 */
+.mica-context-menu-open .cm-selectionBackground { background-color: rgba(120,120,120,.3) !important; }
+
+/* 仅代码块统一为正文选区灰色，源码模式保留独立主题。 */
+.milkdown .milkdown-code-block .cm-editor.cm-focused .cm-selectionBackground,
+.milkdown .milkdown-code-block .mica-context-menu-open .cm-selectionBackground { background-color: rgba(120,120,120,.3) !important; }
+.milkdown .milkdown-code-block .cm-content::selection,
+.milkdown .milkdown-code-block .cm-content ::selection { background-color: rgba(120,120,120,.3); }
+
+/* HTML 块编辑器与代码块共用灰色选区，不涉及源码模式。 */
+.mica-html-block .cm-editor.cm-focused .cm-selectionBackground,
+.mica-html-block .mica-context-menu-open .cm-selectionBackground { background-color: rgba(120,120,120,.3) !important; }
+.mica-html-block .cm-content::selection,
+.mica-html-block .cm-content ::selection { background-color: rgba(120,120,120,.3); }
